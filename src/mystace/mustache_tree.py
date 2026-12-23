@@ -11,7 +11,7 @@ from .exceptions import (
     NodeHasNoChildren,
     StrayClosingTagError,
 )
-from .tokenize import TokenTuple, TokenType, mustache_tokenizer
+from .tokenize import TokenTuple, TokenType, describe_location, mustache_tokenizer
 from .util import html_escape
 
 if t.TYPE_CHECKING:
@@ -46,12 +46,13 @@ class TagType(enum.Enum):
 
 
 class MustacheTreeNode:
-    __slots__ = ("tag_type", "data", "children", "offset", "source")
+    __slots__ = ("tag_type", "data", "children", "indentation", "source")
 
     tag_type: TagType
     data: str
     children: t.Optional[t.List[MustacheTreeNode]]
-    offset: int
+    # The whitespace before a standalone partial. Empty for anything else.
+    indentation: str
     # The template this tree was parsed from. Only set on root nodes.
     source: t.Optional[str]
 
@@ -59,12 +60,12 @@ class MustacheTreeNode:
         self,
         tag_type: TagType,
         data: str,
-        offset: int,
+        indentation: str = "",
         source: t.Optional[str] = None,
     ) -> None:
         self.tag_type = tag_type
         self.data = data
-        self.offset = offset
+        self.indentation = indentation
         self.source = source
 
         # ROOT = -1
@@ -134,6 +135,8 @@ ProgramT = t.List[t.Tuple[int, t.Any, t.Optional[t.Tuple[str, ...]], t.Any]]
 # The enclosing contexts, as a linked list of (context, parent) pairs.
 ParentT = t.Optional[t.Tuple[ContextObjT, t.Any]]
 
+_PartialT = t.TypeVar("_PartialT")
+
 # Indented variants of partials are kept up to this indentation. A recursive partial can
 # be indented arbitrarily far depending on the data, so this needs a bound.
 _MAX_CACHED_INDENT = 64
@@ -160,7 +163,7 @@ def _compile_tree(root: MustacheTreeNode) -> ProgramT:
                 literals = []
 
             if tag_type is TagType.PARTIAL:
-                ops.append((_OP_PARTIAL, node.data, None, node.offset))
+                ops.append((_OP_PARTIAL, node.data, None, node.indentation))
                 continue
 
             key: t.Any = node.data
@@ -194,28 +197,27 @@ class _Template:
     def __init__(self, tree: MustacheTreeNode) -> None:
         self.program = _compile_tree(tree)
         self.source = tree.source
-        self.indented_programs: t.Dict[int, ProgramT] = {}
+        self.indented_programs: t.Dict[str, ProgramT] = {}
 
-    def get_program(self, indent: int) -> ProgramT:
+    def get_program(self, indentation: str) -> ProgramT:
         """
         Get the program with each line of the template indented.
 
         The spec defines this as indenting the source of the partial before rendering,
         so do exactly that. Newlines in the data must not be indented.
         """
-        if not indent or not self.source:
+        if not indentation or not self.source:
             return self.program
 
-        program = self.indented_programs.get(indent)
+        program = self.indented_programs.get(indentation)
         if program is None:
-            spaces = " " * indent
-            source = spaces + self.source.replace("\n", "\n" + spaces)
+            source = indentation + self.source.replace("\n", "\n" + indentation)
             if self.source.endswith("\n"):
-                source = source[:-indent]
+                source = source[: -len(indentation)]
 
             program = _compile_tree(create_mustache_tree(source))
-            if indent <= _MAX_CACHED_INDENT:
-                self.indented_programs[indent] = program
+            if len(indentation) <= _MAX_CACHED_INDENT:
+                self.indented_programs[indentation] = program
 
         return program
 
@@ -225,12 +227,26 @@ def _get_cached_template(source: str) -> _Template:
     return _Template(create_mustache_tree(source))
 
 
+def _compile_partials(
+    partials: t.Dict[str, str], compile_fn: t.Callable[[str], _PartialT]
+) -> t.Dict[str, _PartialT]:
+    """Compile each partial, adding the name of the partial to any errors."""
+    res: t.Dict[str, _PartialT] = {}
+    for name, source in partials.items():
+        try:
+            res[name] = compile_fn(source)
+        except MystaceError as exc:
+            exc.args = (f'In partial "{name}": {exc}',)
+            raise
+    return res
+
+
 def _lookup_in_parents(key: t.Any, context: ContextObjT, parent: ParentT) -> t.Any:
     """Look up the first part of a key that wasn't found in the current context."""
     if key is _CURRENT_CONTEXT:
         return context
 
-    while context is not None and parent is not None:
+    while parent is not None:
         context, parent = parent
         if isinstance(context, dict) and key in context:
             return context[key]
@@ -243,7 +259,7 @@ def _lookup_rest(value: t.Any, rest: t.Tuple[str, ...]) -> t.Any:
     # TODO I think this is where changes need to be made if we want to
     # support lambdas.
     for key in rest:
-        if isinstance(value, list):
+        if isinstance(value, list) or type(value) is tuple:
             try:
                 value = value[int(key)]
             except Exception:
@@ -306,7 +322,8 @@ def _render(
 
             elif op == _OP_SECTION:
                 if value:
-                    if isinstance(value, list):
+                    # Named tuples are more like objects, so don't iterate over them
+                    if isinstance(value, list) or type(value) is tuple:
                         items = iter(value)
                         stack.append((ops, context, parent, arg, items))
                         parent = (context, parent)
@@ -397,10 +414,7 @@ class MustacheRenderer:
         partials_tree_dict = None
 
         if partials is not None:
-            partials_tree_dict = {
-                key: create_mustache_tree(partial_data)
-                for key, partial_data in partials.items()
-            }
+            partials_tree_dict = _compile_partials(partials, create_mustache_tree)
 
         template_tree = create_mustache_tree(template_str)
 
@@ -485,20 +499,51 @@ def process_raw_token_list(
     return res_token_list
 
 
+def _section_error(text: str) -> MystaceError:
+    """
+    Create the error for a template with mismatched section tags.
+
+    Tokens don't include their location, so find the mismatch again while keeping track
+    of it. This way, valid templates don't pay for it.
+    """
+    tag_locs: t.List[int] = []
+    tokens = mustache_tokenizer(text, tag_locs=tag_locs)
+    tags = [token for token in tokens if token.type is not TokenType.LITERAL]
+    open_sections: t.List[t.Tuple[str, str]] = []
+
+    for (token_type, name, _), loc in zip(tags, tag_locs):
+        if token_type in (TokenType.SECTION, TokenType.INVERTED_SECTION):
+            open_sections.append((name, describe_location(text, loc)))
+        elif token_type is TokenType.END_SECTION:
+            location = describe_location(text, loc)
+            if not open_sections:
+                return StrayClosingTagError(
+                    f'Opening tag for "{name}" not found ({location})'
+                )
+            open_name, open_location = open_sections.pop()
+            if open_name != name:
+                return StrayClosingTagError(
+                    f'Closing tag "{name}" ({location}) does not match '
+                    f'section "{open_name}" ({open_location})'
+                )
+
+    name, location = open_sections[-1]
+    return MissingClosingTagError(f'Missing closing tag for "{name}" ({location})')
+
+
 def create_mustache_tree(thing: str) -> MustacheTreeNode:
-    root = MustacheTreeNode(TagType.ROOT, "", 0, thing)
+    root = MustacheTreeNode(TagType.ROOT, "", source=thing)
     work_stack: t.Deque[MustacheTreeNode] = deque([root])
     work_stack_append = work_stack.append  # Cache method lookup
     work_stack_pop = work_stack.pop  # Cache method lookup
 
     raw_token_list = mustache_tokenizer(thing)
     token_list = process_raw_token_list(raw_token_list)
+    raw_index = 0
 
     for token_type, token_data, token_offset in token_list:
         if token_type is TokenType.LITERAL:
-            work_stack[-1].add_child(
-                MustacheTreeNode(TagType.LITERAL, token_data, token_offset)
-            )
+            work_stack[-1].add_child(MustacheTreeNode(TagType.LITERAL, token_data))
 
         elif (
             token_type is TokenType.SECTION or token_type is TokenType.INVERTED_SECTION
@@ -508,13 +553,13 @@ def create_mustache_tree(thing: str) -> MustacheTreeNode:
                 if token_type is TokenType.SECTION
                 else TagType.INVERTED_SECTION
             )
-            section_node = MustacheTreeNode(tag_type, token_data, token_offset)
+            section_node = MustacheTreeNode(tag_type, token_data)
             work_stack[-1].add_child(section_node)
             work_stack_append(section_node)
 
         elif token_type is TokenType.END_SECTION:
-            if work_stack[-1].data != token_data:
-                raise StrayClosingTagError(f'Opening tag for "{token_data}" not found.')
+            if len(work_stack) == 1 or work_stack[-1].data != token_data:
+                raise _section_error(thing)
             work_stack_pop()
 
         elif token_type is TokenType.VARIABLE or token_type is TokenType.RAW_VARIABLE:
@@ -523,9 +568,7 @@ def create_mustache_tree(thing: str) -> MustacheTreeNode:
                 if token_type is TokenType.VARIABLE
                 else TagType.VARIABLE_RAW
             )
-            work_stack[-1].add_child(
-                MustacheTreeNode(tag_type, token_data, token_offset)
-            )
+            work_stack[-1].add_child(MustacheTreeNode(tag_type, token_data))
 
         elif token_type is TokenType.COMMENT or token_type is TokenType.DELIMITER:
             # Comments and delimiters don't add nodes to the tree
@@ -534,22 +577,29 @@ def create_mustache_tree(thing: str) -> MustacheTreeNode:
         elif token_type is TokenType.PARTIAL:
             # Only standalone partials are indented, which are the ones with no other
             # text before them on the line.
-            siblings = work_stack[-1].children
-            if (
-                siblings
-                and siblings[-1].tag_type is TagType.LITERAL
-                and not siblings[-1].data.endswith("\n")
-            ):
-                token_offset = 0
+            indentation = ""
+            if token_offset:
+                # The whitespace may already be removed, so look at the raw tokens. The
+                # index has to advance past every such partial to find the right one.
+                token = TokenTuple(token_type, token_data, token_offset)
+                raw_index = raw_token_list.index(token, raw_index) + 1
+
+                siblings = work_stack[-1].children
+                if (
+                    not siblings
+                    or siblings[-1].tag_type is not TagType.LITERAL
+                    or siblings[-1].data.endswith("\n")
+                ):
+                    indentation = raw_token_list[raw_index - 2].data
 
             work_stack[-1].add_child(
-                MustacheTreeNode(TagType.PARTIAL, token_data, token_offset)
+                MustacheTreeNode(TagType.PARTIAL, token_data, indentation)
             )
         else:
-            raise MystaceError
+            raise MystaceError(f"Unexpected token type: {token_type}")
 
     if work_stack[-1].tag_type is not TagType.ROOT:
-        raise MissingClosingTagError(f"Missing closing tag for {work_stack[-1].data}")
+        raise _section_error(thing)
 
     return root
 
@@ -564,9 +614,7 @@ def render_from_template(
     # The compiled templates never leave this function, so sharing them is safe.
     partial_templates: t.Dict[str, _Template] = {}
     if partials is not None:
-        partial_templates = {
-            key: _get_cached_template(partial) for key, partial in partials.items()
-        }
+        partial_templates = _compile_partials(partials, _get_cached_template)
 
     return _render(
         _get_cached_template(template).program,

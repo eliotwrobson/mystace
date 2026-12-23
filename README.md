@@ -18,7 +18,7 @@ Mystace outperforms all other pure Python mustache implementations through its c
 
 ### mystace is fully spec compliant
 
-Mystace passes **all 163 required tests** from the official [{{mustache}} spec](https://github.com/mustache/spec) v1.4.3, providing complete support for:
+Mystace passes **all 136 required tests** from the official [{{mustache}} spec](https://github.com/mustache/spec) v1.4.3, providing complete support for:
 
 - Variables (escaped and unescaped)
 - Sections (normal and inverted)
@@ -26,11 +26,11 @@ Mystace passes **all 163 required tests** from the official [{{mustache}} spec](
 - Comments
 - Delimiter changes (e.g., `{{=<% %>=}}`)
 
-The 66 skipped tests are for **optional features** not in the core spec:
+The 58 skipped tests are for **optional features** not in the core spec:
 
-- Lambda functions (`~lambdas.json` - 22 tests)
-- Dynamic partial names (`~dynamic-names.json` - 22 tests)
-- Template inheritance (`~inheritance.json` - 34 tests)
+- Lambda functions (`~lambdas.json` - 10 tests)
+- Dynamic partial names (`~dynamic-names.json` - 21 tests)
+- Template inheritance (`~inheritance.json` - 27 tests)
 
 These optional modules (prefixed with `~` in the spec) may be implemented in future versions. To see detailed test results, check [the spec test file](https://github.com/eliotwrobson/mystace/blob/main/tests/test_specs.py).
 

@@ -43,9 +43,26 @@ _TAG_TYPES = {
 }
 
 
+def describe_location(text: str, loc: int) -> str:
+    """Describe a location in a template, for use in error messages."""
+    line = text.count("\n", 0, loc) + 1
+    column = loc - text.rfind(
+        "\n", 0, loc
+    )  # Works on the first line, since rfind is -1
+    return f"line {line}, column {column}"
+
+
+def _tag_not_closed_error(text: str, loc: int) -> ex.MystaceError:
+    snippet = text[loc : loc + 40].split("\n", 1)[0]
+    return ex.MystaceError(
+        f'Tag not closed: "{snippet}" ({describe_location(text, loc)})'
+    )
+
+
 def mustache_tokenizer(
     text: str,
     tags: t.Tuple[str, str] = (R"{{", R"}}"),
+    tag_locs: t.Optional[t.List[int]] = None,
 ) -> t.List[TokenTuple]:
     """
     Split a template into tokens.
@@ -54,6 +71,8 @@ def mustache_tokenizer(
     first tag is on, any complete lines, and the start of the line the second tag is on.
     Only the outer two matter for detecting standalone tags, so there is no need to
     create a token for each line.
+
+    If tag_locs is given, the location of each tag in the text is appended to it.
     """
     res_list: t.List[TokenTuple] = []
     res_list_append = res_list.append  # Cache method lookup
@@ -109,7 +128,7 @@ def mustache_tokenizer(
 
         content_start = cursor_loc + start_tag_len
         if content_start >= text_len:
-            raise ex.MystaceError("Tag not closed.")
+            raise _tag_not_closed_error(text, cursor_loc)
 
         char = text[content_start]
         token_type = _TAG_TYPES.get(char, TokenType.VARIABLE)
@@ -124,7 +143,10 @@ def mustache_tokenizer(
 
         end_loc = text.find(end_tag_to_search, content_start)
         if end_loc == -1:
-            raise ex.MystaceError("Tag not closed.")
+            raise _tag_not_closed_error(text, cursor_loc)
+
+        if tag_locs is not None:
+            tag_locs.append(cursor_loc)
 
         token_content = text[content_start:end_loc].strip()
         # This handles the "inline indentation" case, where a partial
@@ -136,7 +158,6 @@ def mustache_tokenizer(
                 0 if seen_tag_in_current_line else newline_offset,
             )
         )
-        cursor_loc = end_loc + len(end_tag_to_search)
         seen_tag_in_current_line = True
 
         # Handle delimiter changes
@@ -144,9 +165,12 @@ def mustache_tokenizer(
             parts = token_content.split()
             if len(parts) != 2:
                 raise ex.DelimiterError(
-                    f"Delimiter tag must contain exactly 2 delimiters, got {len(parts)}"
+                    "Delimiter tag must contain exactly 2 delimiters, "
+                    f"got {len(parts)} ({describe_location(text, cursor_loc)})"
                 )
             start_tag, end_tag = parts
             start_tag_len = len(start_tag)  # Update cached length
+
+        cursor_loc = end_loc + len(end_tag_to_search)
 
     return res_list

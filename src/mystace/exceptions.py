@@ -4,7 +4,8 @@
 
 class MystaceError(Exception):
     """
-    Mystace base exception. Not raised.
+    Mystace base exception. Raised directly for tags that are missing their
+    closing delimiter.
     """
 
     pass

@@ -19,7 +19,7 @@ classifiers = [
 ]
 
 [project.urls]
-Repository = "https://github.com/eliot-robson/mystace"
+Repository = "https://github.com/eliotwrobson/mystace"
 
 [build-system]
 requires = ["hatchling", "hatch-vcs"]

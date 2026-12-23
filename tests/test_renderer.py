@@ -4,6 +4,7 @@ import typing as t
 import pytest
 
 from mystace import (
+    DelimiterError,
     MissingClosingTagError,
     MustacheRenderer,
     MystaceError,
@@ -306,8 +307,6 @@ def test_nest_loops_with_same_key() -> None:
 
 
 # https://github.com/noahmorrison/chevron/issues/49
-# TODO: Tab indentation needs special handling (tabs are currently treated as single spaces)
-@pytest.mark.xfail
 def test_partial_indentation() -> None:
     args = {"template": "\t{{> count }}", "partials": {"count": "\tone\n\ttwo"}}
 
@@ -419,6 +418,96 @@ def test_deep_recursion() -> None:
 def test_inline_whitespace_between_standalone_tags() -> None:
     template = "{{#a}}\n  {{/a}}"
     assert render_from_template(template, {"a": True}) == ""
+
+
+def test_tab_indentation_after_same_partial_inline() -> None:
+    result = render_from_template("xx{{>p}}\n\t\t{{>p}}\n", {}, {"p": "a\nb\n"})
+    assert result == "xxa\nb\n\n\t\ta\n\t\tb\n"
+
+
+# Required tests added to the spec after v1.4.1, which is the version in test_specs
+@pytest.mark.parametrize(
+    "template,data,expected",
+    [
+        ("{{a.b}}", {"a.b": "c"}, ""),
+        ("{{a.b}}", {"a.b": "c", "a": {"b": "d"}}, "d"),
+        (
+            "{{template}}: {{planet}}",
+            {"template": "{{planet}}", "planet": "Earth"},
+            "{{planet}}: Earth",
+        ),
+    ],
+)
+def test_newer_spec_cases(template: str, data: t.Dict, expected: str) -> None:
+    assert render_from_template(template, data) == expected
+
+
+def test_tuple_section() -> None:
+    data = {"items": (1, 2), "empty": ()}
+    template = "{{#items}}({{.}}){{/items}}{{^empty}}none{{/empty}} {{items.1}}"
+    assert render_from_template(template, data) == "(1)(2)none 2"
+
+
+def test_none_in_list_does_not_hide_outer_context() -> None:
+    data = {"items": [None, 1], "x": "X"}
+    assert render_from_template("{{#items}}{{x}}{{/items}}", data) == "XX"
+
+
+@pytest.mark.parametrize(
+    "template,error_type,message",
+    [
+        ("a\nb {{foo", MystaceError, 'Tag not closed: "{{foo" (line 2, column 3)'),
+        ("{{", MystaceError, 'Tag not closed: "{{" (line 1, column 1)'),
+        (
+            "a\n{{{foo}}\nb",
+            MystaceError,
+            'Tag not closed: "{{{foo}}" (line 2, column 1)',
+        ),
+        (
+            "a\n {{= | =}}",
+            DelimiterError,
+            "Delimiter tag must contain exactly 2 delimiters, got 1 (line 2, column 2)",
+        ),
+        (
+            "a\n{{/foo}}",
+            StrayClosingTagError,
+            'Opening tag for "foo" not found (line 2, column 1)',
+        ),
+        (
+            "{{/}}",
+            StrayClosingTagError,
+            'Opening tag for "" not found (line 1, column 1)',
+        ),
+        (
+            "{{! c }}\n{{#a}}\n  {{x}}{{/b}}",
+            StrayClosingTagError,
+            'Closing tag "b" (line 3, column 8) does not match '
+            'section "a" (line 2, column 1)',
+        ),
+        (
+            "{{#a}}{{/a}}\n{{=<% %>=}}<%^b%><%#c%><%/c%>",
+            MissingClosingTagError,
+            'Missing closing tag for "b" (line 2, column 12)',
+        ),
+    ],
+)
+def test_error_messages(
+    template: str, error_type: t.Type[MystaceError], message: str
+) -> None:
+    for render in (
+        render_from_template,
+        lambda *args: MustacheRenderer.from_template(args[0], *args[2:]),
+    ):
+        with pytest.raises(MystaceError) as exc_info:
+            render(template, {})
+        assert exc_info.type is error_type
+        assert str(exc_info.value) == message
+
+        # Errors in partials say which partial they're from
+        with pytest.raises(MystaceError) as exc_info:
+            render("{{>p}}", {}, {"p": template})
+        assert exc_info.type is error_type
+        assert str(exc_info.value) == f'In partial "p": {message}'
 
 
 # https://github.com/noahmorrison/chevron/pull/73

@@ -2,7 +2,7 @@
 Mustache v1.4 implementation.
 
 To render a mustache template use `mystace.render_from_template`.
-Processed templates are cached via `MustacheRenderer.from_template`.
+To reuse a processed template, create a renderer with `MustacheRenderer.from_template`.
 
 Typical usage: ::
 

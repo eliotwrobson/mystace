@@ -5,8 +5,10 @@ import pytest
 
 from mystace import (
     MissingClosingTagError,
+    MustacheRenderer,
     MystaceError,
     StrayClosingTagError,
+    create_mustache_tree,
     render_from_template,
 )
 
@@ -331,8 +333,6 @@ def test_indexed() -> None:
     assert result == expected
 
 
-# TODO: Nested partial indentation with sections needs refinement
-@pytest.mark.xfail
 def test_iterator_scope_indentation() -> None:
     args = {
         "data": {
@@ -349,6 +349,76 @@ def test_iterator_scope_indentation() -> None:
     expected = "    foobar\n     foo\n     bar\n     baz\n"
 
     assert result == expected
+
+
+def test_partial_section_indentation() -> None:
+    template = "<ul>\n  {{>items}}\n</ul>\n"
+    partials = {"items": "{{#items}}\n<li>\n  {{.}}\n</li>\n{{/items}}\n"}
+    data = {"items": ["a", "b"]}
+
+    expected = "<ul>\n  <li>\n    a\n  </li>\n  <li>\n    b\n  </li>\n</ul>\n"
+    assert render_from_template(template, data, partials) == expected
+
+
+def test_partial_not_standalone_is_not_indented() -> None:
+    partials = {"partial": "one\ntwo"}
+
+    result = render_from_template("list: {{>partial}}", {}, partials)
+    assert result == "list: one\ntwo"
+
+    result = render_from_template("  {{>partial}} end", {}, partials)
+    assert result == "  one\ntwo end"
+
+
+def test_partial_indentation_does_not_apply_to_data() -> None:
+    result = render_from_template(
+        "  {{>partial}}\n", {"content": "a\nb"}, {"partial": "{{content}}\nc\n"}
+    )
+    assert result == "  a\nb\n  c\n"
+
+
+def test_partial_at_different_indentations() -> None:
+    renderer = MustacheRenderer.from_template(
+        "{{>p}}\n  {{>p}}\n    {{>p}}\n", {"p": "a\nb\n"}
+    )
+    expected = "a\nb\n  a\n  b\n    a\n    b\n"
+
+    assert renderer.render({}) == expected
+    assert renderer.render({}) == expected
+
+
+def test_changing_partials_after_creating_renderer() -> None:
+    partials = {"p": create_mustache_tree("old")}
+    renderer = MustacheRenderer(create_mustache_tree("{{>p}}"), partials)
+    assert renderer.render({}) == "old"
+
+    partials["p"] = create_mustache_tree("new")
+    assert renderer.render({}) == "new"
+
+
+def test_render_from_template_with_different_partials() -> None:
+    # Templates are cached between calls, but the partials must not be tied to them
+    assert render_from_template("{{>p}}", {}, {"p": "one"}) == "one"
+    assert render_from_template("{{>p}}", {}, {"p": "two"}) == "two"
+    assert render_from_template("{{>p}}", {}) == ""
+
+
+def test_deep_recursion() -> None:
+    depth = 5_000
+    data: t.Dict = {"child": None}
+    for _ in range(depth):
+        data = {"child": data}
+
+    partials = {"node": "x{{#child}}{{>node}}{{/child}}"}
+    assert render_from_template("{{>node}}", data, partials) == "x" * (depth + 1)
+
+    template = "{{#a}}" * depth + "x" + "{{/a}}" * depth
+    assert render_from_template(template, {"a": True}) == "x"
+
+
+def test_inline_whitespace_between_standalone_tags() -> None:
+    template = "{{#a}}\n  {{/a}}"
+    assert render_from_template(template, {"a": True}) == ""
 
 
 # https://github.com/noahmorrison/chevron/pull/73

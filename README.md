@@ -73,6 +73,9 @@ print(renderer.render({'name': 'Alice'}))  # Hello, Alice!
 print(renderer.render({'name': 'Bob'}))    # Hello, Bob!
 ```
 
+`render_from_template` also caches the most recently used templates, but
+`MustacheRenderer` avoids the cache lookup and never needs to parse a template again.
+
 ### Sections
 
 ```python
@@ -199,6 +202,9 @@ uv run pytest tests/ --cov=src/mystace --cov-report=term --ignore=tests/test_spe
 # Run benchmarks (Python 3.14 only)
 uv run pytest tests/test_speed.py --benchmark-only
 
+# Also save profiles and flame graphs to cprofile_stats/
+MYSTACE_PROFILE=1 uv run pytest tests/test_speed.py --benchmark-only
+
 # Format code
 uv run ruff format
 
@@ -211,8 +217,8 @@ uv run mypy src/
 Mystace is designed for speed through:
 
 - **Pre-parsed templates**: Parse once, render many times with `MustacheRenderer`
-- **Efficient tree structure**: Optimized internal representation
-- **Minimal overhead**: Pure Python with no unnecessary allocations
+- **Flattened templates**: Static text is merged and keys are split ahead of time, so rendering does as little work as possible
+- **Minimal overhead**: Pure Python with no dependencies
 
 Benchmark results show mystace as the fastest pure Python mustache implementation, particularly excelling at repeated renders of the same template.
 

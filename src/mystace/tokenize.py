@@ -30,17 +30,35 @@ class TokenTuple(t.NamedTuple):
     offset: int  # used by partials to compute indentation.
 
 
+# Tag types by the character following the opening delimiter. Anything else is a variable.
+_TAG_TYPES = {
+    "!": TokenType.COMMENT,
+    "#": TokenType.SECTION,
+    "^": TokenType.INVERTED_SECTION,
+    "/": TokenType.END_SECTION,
+    ">": TokenType.PARTIAL,
+    "=": TokenType.DELIMITER,
+    "{": TokenType.RAW_VARIABLE,
+    "&": TokenType.RAW_VARIABLE,
+}
+
+
 def mustache_tokenizer(
     text: str,
     tags: t.Tuple[str, str] = (R"{{", R"}}"),
 ) -> t.List[TokenTuple]:
-    # Different tokenizers to deal with the stupid delimiter swaps
+    """
+    Split a template into tokens.
+
+    The text between two tags becomes at most three literals: the rest of the line the
+    first tag is on, any complete lines, and the start of the line the second tag is on.
+    Only the outer two matter for detecting standalone tags, so there is no need to
+    create a token for each line.
+    """
     res_list: t.List[TokenTuple] = []
     res_list_append = res_list.append  # Cache method lookup
     start_tag, end_tag = tags
     start_tag_len = len(start_tag)  # Cache length
-    end_literal = "}" + end_tag
-    end_switch = "=" + end_tag
     text_len = len(text)  # Cache length
     cursor_loc = 0
     newline_offset = 0
@@ -48,104 +66,87 @@ def mustache_tokenizer(
 
     while cursor_loc < text_len:
         next_tag_loc = text.find(start_tag, cursor_loc)
-        # If we're at the tag location, yield it
-        if cursor_loc == next_tag_loc:
-            end_tag_to_search = end_tag
 
-            tag_type_loc = cursor_loc + start_tag_len
-            offset = 1
-            # '!': 'comment',
-            # '#': 'section',
-            # '^': 'inverted section',
-            # '/': 'end',
-            # '>': 'partial',
-            # '=': 'set delimiter?',
-            # '{': 'no escape?',
-            # '&': 'no escape'
-            if tag_type_loc >= text_len:
-                raise ex.MystaceError("Tag not closed.")
+        if next_tag_loc != cursor_loc:
+            literal_end = text_len if next_tag_loc == -1 else next_tag_loc
+            last_line_start = text.rfind("\n", cursor_loc, literal_end) + 1
 
-            char = text[tag_type_loc]
-            if char == "!":
-                new_token_type = TokenType.COMMENT
-            elif char == "#":
-                new_token_type = TokenType.SECTION
-            elif char == "^":
-                new_token_type = TokenType.INVERTED_SECTION
-            elif char == "/":
-                new_token_type = TokenType.END_SECTION
-            elif char == ">":
-                new_token_type = TokenType.PARTIAL
-            elif char == "=":
-                new_token_type = TokenType.DELIMITER
-                end_tag_to_search = end_switch
-                offset = 1
-            elif char == "{" or char == "&":
-                new_token_type = TokenType.RAW_VARIABLE
-                if char == "{":
-                    end_tag_to_search = end_literal
-            else:
-                # Just a variable
-                new_token_type = TokenType.VARIABLE
-                offset = 0
-
-            # Search for end tag starting after the start tag and any offset
-            search_start = cursor_loc + start_tag_len + offset
-            end_loc = text.find(end_tag_to_search, search_start)
-
-            if end_loc == -1:
-                raise ex.MystaceError("Tag not closed.")
-
-            # This handles the "inline indentation" case, where a partial
-            # doesn't get indented if it is not the first tag on a line
-            effective_newline_offset = 0 if seen_tag_in_current_line else newline_offset
-
-            # yield
-            token_content = text[cursor_loc + start_tag_len + offset : end_loc].strip()
-            res_list_append(
-                TokenTuple(
-                    new_token_type,
-                    token_content,
-                    effective_newline_offset,
-                )
-            )
-            cursor_loc = len(end_tag_to_search) + end_loc
-            seen_tag_in_current_line = True
-
-            # Handle delimiter changes
-            if new_token_type == TokenType.DELIMITER:
-                # Parse new delimiters from token content
-                parts = token_content.split()
-                if len(parts) != 2:
-                    raise ex.DelimiterError(
-                        f"Delimiter tag must contain exactly 2 delimiters, got {len(parts)}"
+            if last_line_start:
+                # Finish the line that the previous tag is on
+                if cursor_loc:
+                    first_line_end = text.find("\n", cursor_loc) + 1
+                    res_list_append(
+                        TokenTuple(
+                            TokenType.LITERAL,
+                            text[cursor_loc:first_line_end],
+                            newline_offset,
+                        )
                     )
-                start_tag, end_tag = parts
-                start_tag_len = len(start_tag)  # Update cached length
-                # Update all the computed end tags
-                end_literal = "}" + end_tag
-                end_switch = "=" + end_tag
+                    cursor_loc = first_line_end
 
-        # Otherwise, yield the next literal, ending at newlines as-necessary
-        else:
-            next_literal_end = text_len
-            next_newline_loc = text.find("\n", cursor_loc)
-
-            if next_newline_loc != -1:
-                next_literal_end = min(next_literal_end, next_newline_loc + 1)
-
-            if next_tag_loc != -1:
-                next_literal_end = min(next_literal_end, next_tag_loc)
-
-            literal_text = text[cursor_loc:next_literal_end]
-
-            res_list_append(TokenTuple(TokenType.LITERAL, literal_text, newline_offset))
-
-            if literal_text.endswith("\n"):
                 newline_offset = 0
                 seen_tag_in_current_line = False
-            else:
-                newline_offset += len(literal_text)
 
-            cursor_loc = next_literal_end
+                if cursor_loc < last_line_start:
+                    res_list_append(
+                        TokenTuple(
+                            TokenType.LITERAL, text[cursor_loc:last_line_start], 0
+                        )
+                    )
+                    cursor_loc = last_line_start
+
+            if cursor_loc < literal_end:
+                res_list_append(
+                    TokenTuple(
+                        TokenType.LITERAL, text[cursor_loc:literal_end], newline_offset
+                    )
+                )
+                newline_offset += literal_end - cursor_loc
+
+            if next_tag_loc == -1:
+                break
+            cursor_loc = next_tag_loc
+
+        content_start = cursor_loc + start_tag_len
+        if content_start >= text_len:
+            raise ex.MystaceError("Tag not closed.")
+
+        char = text[content_start]
+        token_type = _TAG_TYPES.get(char, TokenType.VARIABLE)
+        end_tag_to_search = end_tag
+
+        if token_type is not TokenType.VARIABLE:
+            content_start += 1
+            if char == "{":
+                end_tag_to_search = "}" + end_tag
+            elif char == "=":
+                end_tag_to_search = "=" + end_tag
+
+        end_loc = text.find(end_tag_to_search, content_start)
+        if end_loc == -1:
+            raise ex.MystaceError("Tag not closed.")
+
+        token_content = text[content_start:end_loc].strip()
+        # This handles the "inline indentation" case, where a partial
+        # doesn't get indented if it is not the first tag on a line
+        res_list_append(
+            TokenTuple(
+                token_type,
+                token_content,
+                0 if seen_tag_in_current_line else newline_offset,
+            )
+        )
+        cursor_loc = end_loc + len(end_tag_to_search)
+        seen_tag_in_current_line = True
+
+        # Handle delimiter changes
+        if token_type is TokenType.DELIMITER:
+            parts = token_content.split()
+            if len(parts) != 2:
+                raise ex.DelimiterError(
+                    f"Delimiter tag must contain exactly 2 delimiters, got {len(parts)}"
+                )
+            start_tag, end_tag = parts
+            start_tag_len = len(start_tag)  # Update cached length
+
     return res_list

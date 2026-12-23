@@ -3,8 +3,7 @@ from __future__ import annotations
 import enum
 import typing as t
 from collections import deque
-
-import typing_extensions as te
+from functools import lru_cache
 
 from .exceptions import (
     MissingClosingTagError,
@@ -15,7 +14,9 @@ from .exceptions import (
 from .tokenize import TokenTuple, TokenType, mustache_tokenizer
 from .util import html_escape
 
-# be returned
+if t.TYPE_CHECKING:
+    import typing_extensions as te
+
 ContextObjT = t.Any
 
 # Tokens that can appear standalone on a line (for whitespace removal)
@@ -27,92 +28,6 @@ _STANDALONE_TOKENS = (
     TokenType.PARTIAL,
     TokenType.DELIMITER,
 )
-
-# Pre-compute common space strings for indentation (avoids repeated multiplication)
-_SPACE_CACHE = [""] + [" " * i for i in range(1, 33)]  # Cache up to 32 spaces
-
-
-def _get_spaces(n: int) -> str:
-    """Get n spaces, using cache when possible."""
-    if n < len(_SPACE_CACHE):
-        return _SPACE_CACHE[n]
-    return " " * n
-
-
-class ContextNode:
-    __slots__ = ("context", "parent_context_node")
-
-    context: ContextObjT
-    parent_context_node: t.Optional[ContextNode]
-
-    def __init__(
-        self,
-        context: ContextObjT,
-        parent_context_node: t.Optional[ContextNode] = None,
-    ) -> None:
-        self.context = context
-        self.parent_context_node = parent_context_node
-
-    def get(self, key: str) -> t.Any:
-        if key == ".":
-            return self.context
-
-        # Use iterator to avoid copying keys
-        chain_iter = iter(key.split("."))
-        curr_ctx = self.context
-        parent_node = self.parent_context_node
-
-        first_key = next(chain_iter)
-
-        # TODO I think this is where changes need to be made if we want to
-        # support indexing and lambdas.
-        outer_context = None
-
-        while curr_ctx is not None:
-            if isinstance(curr_ctx, dict) and first_key in curr_ctx:
-                outer_context = curr_ctx[first_key]
-                break
-            else:
-                if parent_node is None:
-                    curr_ctx = None
-                else:
-                    curr_ctx = parent_node.context
-                    parent_node = parent_node.parent_context_node
-
-        if outer_context is None:
-            return None
-
-        # Loop through the rest
-        for key in chain_iter:
-            if isinstance(outer_context, list):
-                try:
-                    int_key = int(key)
-                    outer_context = outer_context[int_key]
-                except Exception:
-                    return None
-
-            elif isinstance(outer_context, dict) and key in outer_context:
-                outer_context = outer_context[key]
-            else:
-                return None
-
-        return outer_context
-
-    def open_section(self, key: str) -> t.List[ContextNode]:
-        new_context = self.get(key)
-
-        # If lookup is "falsy", no need to open the section or copy
-        # new context
-        if not new_context:
-            return []
-
-        # In the case of the list, need a new context for each item
-        if isinstance(new_context, list):
-            # Pre-allocate list for better performance
-            res_list = [ContextNode(item, self) for item in new_context]
-            return res_list
-
-        return [ContextNode(new_context, self)]
 
 
 class TagType(enum.Enum):
@@ -131,22 +46,26 @@ class TagType(enum.Enum):
 
 
 class MustacheTreeNode:
-    __slots__ = ("tag_type", "data", "children", "offset")
+    __slots__ = ("tag_type", "data", "children", "offset", "source")
 
     tag_type: TagType
     data: str
     children: t.Optional[t.List[MustacheTreeNode]]
     offset: int
+    # The template this tree was parsed from. Only set on root nodes.
+    source: t.Optional[str]
 
     def __init__(
         self,
         tag_type: TagType,
         data: str,
         offset: int,
+        source: t.Optional[str] = None,
     ) -> None:
         self.tag_type = tag_type
         self.data = data
         self.offset = offset
+        self.source = source
 
         # ROOT = -1
         # LITERAL = 0
@@ -188,10 +107,243 @@ class MustacheTreeNode:
         return f"<{self.__class__.__name__}: {self.tag_type}>"
 
 
+# Rendering doesn't walk the tree directly. Each tree is first flattened into a program:
+# a list of (op, key, rest, arg) tuples with adjacent literals merged and keys pre-split.
+# For the key "a.b.c", key is "a" and rest is ("b", "c"), or None for undotted keys.
+#
+# arg is the text for literals, the program for the section body for sections, and the
+# indentation for partials.
+_OP_LITERAL = 0
+_OP_VARIABLE = 1
+_OP_VARIABLE_RAW = 2
+_OP_SECTION = 3
+_OP_INVERTED_SECTION = 4
+_OP_PARTIAL = 5
+
+_TAG_TYPE_TO_OP = {
+    TagType.SECTION: _OP_SECTION,
+    TagType.INVERTED_SECTION: _OP_INVERTED_SECTION,
+    TagType.VARIABLE: _OP_VARIABLE,
+    TagType.VARIABLE_RAW: _OP_VARIABLE_RAW,
+}
+
+# Key for the implicit iterator ("."). Never equal to a key in user data.
+_CURRENT_CONTEXT: t.Any = object()
+
+ProgramT = t.List[t.Tuple[int, t.Any, t.Optional[t.Tuple[str, ...]], t.Any]]
+# The enclosing contexts, as a linked list of (context, parent) pairs.
+ParentT = t.Optional[t.Tuple[ContextObjT, t.Any]]
+
+# Indented variants of partials are kept up to this indentation. A recursive partial can
+# be indented arbitrarily far depending on the data, so this needs a bound.
+_MAX_CACHED_INDENT = 64
+
+
+def _compile_tree(root: MustacheTreeNode) -> ProgramT:
+    """Flatten a tree into a program. Iterative, so nesting depth isn't limited."""
+    assert root.children is not None
+    program: ProgramT = []
+    work_stack = [(program, iter(root.children))]
+
+    while work_stack:
+        ops, nodes = work_stack[-1]
+        literals: t.List[str] = []
+
+        for node in nodes:
+            tag_type = node.tag_type
+            if tag_type is TagType.LITERAL:
+                literals.append(node.data)
+                continue
+
+            if literals:
+                ops.append((_OP_LITERAL, None, None, "".join(literals)))
+                literals = []
+
+            if tag_type is TagType.PARTIAL:
+                ops.append((_OP_PARTIAL, node.data, None, node.offset))
+                continue
+
+            key: t.Any = node.data
+            rest: t.Optional[t.Tuple[str, ...]] = None
+            if key == ".":
+                key = _CURRENT_CONTEXT
+            elif "." in key:
+                key, *rest_list = key.split(".")
+                rest = tuple(rest_list)
+
+            if node.children is None:
+                ops.append((_TAG_TYPE_TO_OP[tag_type], key, rest, None))
+            else:
+                body: ProgramT = []
+                ops.append((_TAG_TYPE_TO_OP[tag_type], key, rest, body))
+                work_stack.append((body, iter(node.children)))
+                break
+        else:
+            if literals:
+                ops.append((_OP_LITERAL, None, None, "".join(literals)))
+            work_stack.pop()
+
+    return program
+
+
+class _Template:
+    """A compiled template, along with its indented variants for use as a partial."""
+
+    __slots__ = ("program", "source", "indented_programs")
+
+    def __init__(self, tree: MustacheTreeNode) -> None:
+        self.program = _compile_tree(tree)
+        self.source = tree.source
+        self.indented_programs: t.Dict[int, ProgramT] = {}
+
+    def get_program(self, indent: int) -> ProgramT:
+        """
+        Get the program with each line of the template indented.
+
+        The spec defines this as indenting the source of the partial before rendering,
+        so do exactly that. Newlines in the data must not be indented.
+        """
+        if not indent or not self.source:
+            return self.program
+
+        program = self.indented_programs.get(indent)
+        if program is None:
+            spaces = " " * indent
+            source = spaces + self.source.replace("\n", "\n" + spaces)
+            if self.source.endswith("\n"):
+                source = source[:-indent]
+
+            program = _compile_tree(create_mustache_tree(source))
+            if indent <= _MAX_CACHED_INDENT:
+                self.indented_programs[indent] = program
+
+        return program
+
+
+@lru_cache(maxsize=256)
+def _get_cached_template(source: str) -> _Template:
+    return _Template(create_mustache_tree(source))
+
+
+def _lookup_in_parents(key: t.Any, context: ContextObjT, parent: ParentT) -> t.Any:
+    """Look up the first part of a key that wasn't found in the current context."""
+    if key is _CURRENT_CONTEXT:
+        return context
+
+    while context is not None and parent is not None:
+        context, parent = parent
+        if isinstance(context, dict) and key in context:
+            return context[key]
+
+    return None
+
+
+def _lookup_rest(value: t.Any, rest: t.Tuple[str, ...]) -> t.Any:
+    """Resolve the remaining parts of a dotted key."""
+    # TODO I think this is where changes need to be made if we want to
+    # support lambdas.
+    for key in rest:
+        if isinstance(value, list):
+            try:
+                value = value[int(key)]
+            except Exception:
+                return None
+        elif isinstance(value, dict) and key in value:
+            value = value[key]
+        else:
+            return None
+
+    return value
+
+
+def _render(
+    program: ProgramT,
+    get_partial: t.Callable[[str], t.Optional[_Template]],
+    context: ContextObjT,
+    stringify: t.Callable[[t.Any], str],
+    html_escape_fn: t.Callable[[str], str],
+) -> str:
+    # This uses an explicit stack instead of recursion because recursive partials can
+    # nest as deeply as the data does, which could exceed the recursion limit.
+    res_list: t.List[str] = []
+    res_list_append = res_list.append  # Cache method lookup
+    parent: ParentT = None
+    ops = iter(program)
+
+    # What to go back to after the current program: the remaining ops, their context,
+    # and for lists, the section body and the items that still need to be rendered.
+    stack: t.List[t.Tuple[t.Any, ContextObjT, ParentT, t.Any, t.Any]] = []
+
+    while True:
+        for op, key, rest, arg in ops:
+            if op == _OP_LITERAL:
+                res_list_append(arg)
+                continue
+
+            if op == _OP_PARTIAL:
+                partial = get_partial(key)
+                if partial is None:
+                    continue
+                stack.append((ops, context, parent, None, None))
+                ops = iter(partial.get_program(arg))
+                break
+
+            # Usually the key is in the innermost context, so avoid a function call
+            if isinstance(context, dict) and key in context:
+                value = context[key]
+            else:
+                value = _lookup_in_parents(key, context, parent)
+            if rest is not None and value is not None:
+                value = _lookup_rest(value, rest)
+
+            if op <= _OP_VARIABLE_RAW:
+                if value is not None:
+                    str_content = stringify(value)
+                    if str_content:
+                        if op == _OP_VARIABLE:
+                            str_content = html_escape_fn(str_content)
+                        res_list_append(str_content)
+
+            elif op == _OP_SECTION:
+                if value:
+                    if isinstance(value, list):
+                        items = iter(value)
+                        stack.append((ops, context, parent, arg, items))
+                        parent = (context, parent)
+                        context = next(items)
+                    else:
+                        stack.append((ops, context, parent, None, None))
+                        parent = (context, parent)
+                        context = value
+                    ops = iter(arg)
+                    break
+
+            # Inverted sections don't add to the context, since by definition
+            # there is nothing to add.
+            elif not value:
+                stack.append((ops, context, parent, None, None))
+                ops = iter(arg)
+                break
+        else:
+            # Finished the current program
+            if not stack:
+                return "".join(res_list)
+
+            _, _, _, body, items = stack[-1]
+            if items is not None:
+                for context in items:
+                    ops = iter(body)
+                    break
+                else:
+                    ops, context, parent, _, _ = stack.pop()
+            else:
+                ops, context, parent, _, _ = stack.pop()
+
+
 class MustacheRenderer:
     mustache_tree: MustacheTreeNode
     partials_dict: t.Dict[str, MustacheTreeNode]
-    __slots__ = ("mustache_tree", "partials_dict")
+    __slots__ = ("mustache_tree", "partials_dict", "_template", "_partial_templates")
 
     def __init__(
         self,
@@ -209,95 +361,32 @@ class MustacheRenderer:
         else:
             self.partials_dict = {}
 
+        self._template = _Template(mustache_tree)
+        # Compiled on first use, along with the tree each one was compiled from
+        self._partial_templates: t.Dict[str, t.Tuple[MustacheTreeNode, _Template]] = {}
+
+    def _get_partial(self, name: str) -> t.Optional[_Template]:
+        tree = self.partials_dict.get(name)
+        if tree is None:
+            return None
+
+        cached = self._partial_templates.get(name)
+        if cached is not None and cached[0] is tree:
+            return cached[1]
+
+        template = _Template(tree)
+        self._partial_templates[name] = (tree, template)
+        return template
+
     def render(
         self,
         data: ContextObjT,
         stringify: t.Callable[[t.Any], str] = str,
         html_escape_fn: t.Callable[[str], str] = html_escape,
     ) -> str:
-        res_list: t.List[str] = []
-        res_list_append = res_list.append  # Cache method lookup
-        starting_context = ContextNode(data)
-        last_was_newline = True  # Track if we're at the start of a line
-
-        assert self.mustache_tree.children is not None
-
-        # Never need to read the root because it has no data
-        work_deque: t.Deque[t.Tuple[MustacheTreeNode, ContextNode, int]] = deque(
-            (node, starting_context, self.mustache_tree.offset)
-            for node in self.mustache_tree.children
+        return _render(
+            self._template.program, self._get_partial, data, stringify, html_escape_fn
         )
-        work_deque_popleft = work_deque.popleft  # Cache method lookup
-        work_deque_appendleft = work_deque.appendleft  # Cache method lookup
-        while work_deque:
-            curr_node, curr_context, curr_offset = work_deque_popleft()
-            if curr_node.tag_type is TagType.LITERAL:
-                res_list_append(curr_node.data)
-                last_was_newline = curr_node.data.endswith("\n")
-
-                # Add offset for partials after newline, but only if there's
-                # more content coming at the same offset level
-                if last_was_newline and curr_offset > 0:
-                    # Check if the next node also has the same offset
-                    if work_deque and work_deque[0][2] == curr_offset:
-                        res_list_append(_get_spaces(curr_offset))
-
-            elif (
-                curr_node.tag_type is TagType.VARIABLE
-                or curr_node.tag_type is TagType.VARIABLE_RAW
-            ):
-                variable_content = curr_context.get(curr_node.data)
-                if variable_content is not None:
-                    str_content = stringify(variable_content)
-                    # Skip ahead if we get the empty string
-                    if not str_content:
-                        continue
-                    if curr_node.tag_type is TagType.VARIABLE:
-                        str_content = html_escape_fn(str_content)
-
-                    res_list_append(str_content)
-            elif curr_node.tag_type is TagType.SECTION:
-                new_context_stacks = curr_context.open_section(curr_node.data)
-
-                assert curr_node.children is not None
-
-                for new_context_stack in reversed(new_context_stacks):
-                    for child_node in reversed(curr_node.children):
-                        # No need to make a copy of the context per-child, it's immutable
-                        work_deque_appendleft((child_node, new_context_stack, 0))
-
-            elif curr_node.tag_type is TagType.INVERTED_SECTION:
-                # No need to add to the context stack, inverted sections
-                # by definition aren't in the namespace and can't add anything.
-                lookup_data = curr_context.get(curr_node.data)
-
-                assert curr_node.children is not None
-
-                if not bool(lookup_data):
-                    for child_node in reversed(curr_node.children):
-                        work_deque_appendleft((child_node, curr_context, 0))
-
-            elif curr_node.tag_type is TagType.PARTIAL:
-                partial_tree = self.partials_dict.get(curr_node.data)
-
-                if partial_tree is None:
-                    continue
-
-                assert partial_tree.children is not None
-
-                # For standalone partials, add indentation at the beginning
-                # Only add if we're at the start of a line (last output was newline)
-                if curr_node.offset > 0 and last_was_newline:
-                    res_list_append(_get_spaces(curr_node.offset))
-                    last_was_newline = False
-
-                # Propagate the combined offset through the partial content
-                for child_node in reversed(partial_tree.children):
-                    work_deque_appendleft(
-                        (child_node, curr_context, curr_offset + curr_node.offset)
-                    )
-
-        return "".join(res_list)
 
     @classmethod
     def from_template(
@@ -344,91 +433,60 @@ def handle_final_line_clear(
 def process_raw_token_list(
     raw_token_list: t.List[TokenTuple],
 ) -> t.List[TokenTuple]:
+    """Remove the whitespace around tags that are alone on their line."""
     indices_to_delete: t.Set[int] = set()
-    res_token_list: t.List[TokenTuple] = []
-    res_token_list_append = res_token_list.append  # Cache method lookup
+    prev_type: t.Optional[TokenType] = None
 
-    for i, token in enumerate(raw_token_list):
-        token_type, token_data, token_offset = token
-
-        curr_token_can_skip = (
+    for i, (token_type, token_data, _) in enumerate(raw_token_list):
+        # Look for a whitespace literal going onto the next line, where the previous
+        # token is a tag that can be standalone.
+        if (
             token_type is TokenType.LITERAL
+            and prev_type in _STANDALONE_TOKENS
             and token_data.isspace()
             and token_data.endswith("\n")
-        )
-
-        prev_token_can_skip = (
-            len(res_token_list) >= 1 and res_token_list[-1][0] in _STANDALONE_TOKENS
-        )
-
-        remove_double_prev = False
-        double_prev_can_skip = False
-
-        # If the current token is a whitespace literal going onto the next line, and
-        # the previous token is a token that should be on a standalone line.
-        if curr_token_can_skip and prev_token_can_skip:
-            if len(res_token_list) == 1:
-                double_prev_can_skip = True
-            # If the spaces behind the tag are a whitespace-only literal that
-            # doesn't start a new line, get rid of it
-            elif len(res_token_list) >= 2:
-                double_prev_type, double_prev_data, _ = res_token_list[-2]
-
-                if double_prev_type is TokenType.LITERAL:
-                    double_prev_is_space = double_prev_data.isspace()
-                    double_prev_ends_newline = double_prev_data.endswith("\n")
-
-                    if len(res_token_list) == 2:
-                        remove_double_prev = (
-                            double_prev_is_space and not double_prev_ends_newline
-                        )
-
-                        double_prev_can_skip = (
-                            double_prev_is_space or double_prev_ends_newline
-                        )
-                    else:
-                        triple_prev_type, triple_prev_data, _ = res_token_list[-3]
-                        triple_prev_ends_newline = triple_prev_data.endswith("\n")
-
-                        remove_double_prev = (
-                            double_prev_is_space
-                            and not double_prev_ends_newline
-                            and triple_prev_type is TokenType.LITERAL
-                            and triple_prev_ends_newline
-                        )
-
-                        double_prev_can_skip = double_prev_ends_newline or (
-                            double_prev_is_space
-                            and triple_prev_type is TokenType.LITERAL
-                            and triple_prev_ends_newline
-                        )
-
+        ):
+            if i == 1:
+                # The tag is at the start of the template
+                indices_to_delete.add(i)
             else:
-                double_prev_can_skip = True
+                before_type, before_data, _ = raw_token_list[i - 2]
 
-        # If we skip inserting the current token, try popping the one two tokens
-        # ago if needed
-        if double_prev_can_skip and prev_token_can_skip and curr_token_can_skip:
-            indices_to_delete.add(i)
-            if remove_double_prev:
-                indices_to_delete.add(i - 2)
+                if before_type is TokenType.LITERAL:
+                    if before_data.endswith("\n"):
+                        # The tag is at the start of the line
+                        indices_to_delete.add(i)
+                    elif before_data.isspace() and (
+                        i == 2
+                        or (
+                            raw_token_list[i - 3][0] is TokenType.LITERAL
+                            and raw_token_list[i - 3][1].endswith("\n")
+                        )
+                    ):
+                        # The tag is indented, so remove the indentation too
+                        indices_to_delete.add(i)
+                        indices_to_delete.add(i - 2)
 
-        res_token_list_append(token)
+        prev_type = token_type
 
+    # Don't require a trailing newline to remove leading whitespace. This needs to see
+    # the whitespace that is about to be deleted. It can only remove the second to last
+    # token, and the last one is a tag, so the indices to delete stay valid.
+    res_token_list = list(raw_token_list)
     handle_final_line_clear(res_token_list, _STANDALONE_TOKENS)
-    # Don't require a trailing newline to remove leading whitespace.
 
-    # Only filter if we have deletions to avoid unnecessary list creation
     if indices_to_delete:
         res_token_list = [
-            elem for i, elem in enumerate(res_token_list) if i not in indices_to_delete
+            token
+            for i, token in enumerate(res_token_list)
+            if i not in indices_to_delete
         ]
 
     return res_token_list
 
 
 def create_mustache_tree(thing: str) -> MustacheTreeNode:
-    root = MustacheTreeNode(TagType.ROOT, "", 0)
+    root = MustacheTreeNode(TagType.ROOT, "", 0, thing)
     work_stack: t.Deque[MustacheTreeNode] = deque([root])
     work_stack_append = work_stack.append  # Cache method lookup
     work_stack_pop = work_stack.pop  # Cache method lookup
@@ -474,6 +532,16 @@ def create_mustache_tree(thing: str) -> MustacheTreeNode:
             pass
 
         elif token_type is TokenType.PARTIAL:
+            # Only standalone partials are indented, which are the ones with no other
+            # text before them on the line.
+            siblings = work_stack[-1].children
+            if (
+                siblings
+                and siblings[-1].tag_type is TagType.LITERAL
+                and not siblings[-1].data.endswith("\n")
+            ):
+                token_offset = 0
+
             work_stack[-1].add_child(
                 MustacheTreeNode(TagType.PARTIAL, token_data, token_offset)
             )
@@ -493,6 +561,17 @@ def render_from_template(
     stringify: t.Callable[[t.Any], str] = str,
     html_escape_fn: t.Callable[[str], str] = html_escape,
 ) -> str:
-    return MustacheRenderer.from_template(template, partials).render(
-        data, stringify, html_escape_fn
+    # The compiled templates never leave this function, so sharing them is safe.
+    partial_templates: t.Dict[str, _Template] = {}
+    if partials is not None:
+        partial_templates = {
+            key: _get_cached_template(partial) for key, partial in partials.items()
+        }
+
+    return _render(
+        _get_cached_template(template).program,
+        partial_templates.get,
+        data,
+        stringify,
+        html_escape_fn,
     )

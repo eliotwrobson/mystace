@@ -6,7 +6,7 @@ authors = [{ name = "Eliot Robson", email = "eliot.robson24@gmail.com" }]
 license = { text = "MIT" }
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = ["more-itertools>=8", "typing-extensions>=4.15.0"]
+dependencies = []
 classifiers = [
   "Development Status :: 5 - Production/Stable",
   "License :: OSI Approved :: MIT License",
@@ -51,6 +51,7 @@ dev = [
   "ruff>=0.14.9",
   "types-chevron>=0.14.2.20250103",
   "mstache>=0.3.0",
+  "typing-extensions>=4.15.0",
 ]
 
 [tool.pytest.ini_options]

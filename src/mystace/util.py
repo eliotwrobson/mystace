@@ -2,19 +2,19 @@ from typing import Any
 
 LAMBDA = "<lambda>"
 
-# Pre-build translation table for HTML escaping (much faster than multiple replace calls)
-_HTML_ESCAPE_TABLE = str.maketrans(
-    {
-        "&": "&amp;",
-        "<": "&lt;",
-        ">": "&gt;",
-        '"': "&quot;",
-    }
-)
-
 
 def html_escape(s: str) -> str:
-    return s.translate(_HTML_ESCAPE_TABLE)
+    # The membership checks make the common case (nothing to escape) cheap, and this
+    # is faster than str.translate even when there are characters to replace.
+    if "&" in s:  # Must be first, since the other replacements contain "&"
+        s = s.replace("&", "&amp;")
+    if "<" in s:
+        s = s.replace("<", "&lt;")
+    if ">" in s:
+        s = s.replace(">", "&gt;")
+    if '"' in s:
+        s = s.replace('"', "&quot;")
+    return s
 
 
 def is_whitespace(string: str) -> bool:

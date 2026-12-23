@@ -5,11 +5,18 @@ on:
     tags:
       - "v*.*.*"
 jobs:
+  tests:
+    uses: ./.github/workflows/tests.yml
+
+  lint:
+    uses: ./.github/workflows/lint-python.yml
+
   build:
+    needs: [tests, lint]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
 
       - name: Build package
         run: uv build

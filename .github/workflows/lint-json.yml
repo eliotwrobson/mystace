@@ -3,7 +3,7 @@ name: Check JSON syntax
 on:
   push:
     branches:
-      - master
+      - main
     paths:
       - "**.json"
   pull_request:
@@ -13,7 +13,7 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Check all JSON syntax
         uses: limitusus/json-syntax-check@v1.0.3
         with:

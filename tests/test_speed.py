@@ -8,6 +8,7 @@ import os
 import random
 import string
 import subprocess
+import sys
 import typing as t
 import warnings
 
@@ -78,6 +79,42 @@ def generate_test_case_nested(n: int) -> TestCaseT:
         return template, data_dict
 
     return _runner(n)
+
+
+def generate_test_case_html_page(n: int) -> TestCaseT:
+    """A page with a table of n rows, surrounded by multiple lines of static HTML."""
+    static_html = "<div class='box'>\n  <p>Some static content</p>\n</div>\n" * n
+    template = (
+        static_html
+        + """<h1>{{title}}</h1>
+<table>
+{{#rows}}
+  <tr>
+    <td>{{id}}</td>
+    <td>{{user.name}}</td>
+    <td>{{{link}}}</td>
+    {{#active}}
+    <td>Active</td>
+    {{/active}}
+    {{^active}}
+    <td>Inactive</td>
+    {{/active}}
+  </tr>
+{{/rows}}
+</table>
+"""
+        + static_html
+    )
+    rows = [
+        {
+            "id": i,
+            "user": {"name": f"Tom & Jerry {i}" if i % 5 == 0 else f"User {i}"},
+            "link": f"<a href='/{i}'>{i}</a>",
+            "active": i % 2 == 0,
+        }
+        for i in range(n)
+    ]
+    return template, {"title": "Users", "rows": rows}
 
 
 def generate_test_case_random(seed: int) -> TestCaseGeneratorT:
@@ -332,7 +369,9 @@ def _run_benchmark(
         def render_function(_, obj):
             return renderer.render(obj)
     elif render_function_name == "mystace-full":
-        render_function = mystace.render_from_template
+        # Parse the template every time. render_from_template would use its cache.
+        def render_function(template, obj):
+            return mystace.MustacheRenderer.from_template(template).render(obj)
     elif render_function_name == "chevron":
         render_function = chevron.render
     elif render_function_name == "combustache":
@@ -358,24 +397,30 @@ def _run_benchmark(
         assert_never(render_function_name)
 
     try:
-        os.makedirs("cprofile_stats", exist_ok=True)
-        my_locals = locals()
-        my_locals["res"] = None
-        cProfile.runctx(
-            "res = benchmark(render_function, template, names)",
-            globals(),
-            my_locals,
-            f"cprofile_stats/{request.node.name}.cprofile",
-        )
-        res = my_locals["res"]
-        subprocess.Popen(
-            f"python -m flameprof cprofile_stats/{request.node.name}.cprofile > cprofile_stats/{request.node.name}.svg",
-            shell=True,
-        )
+        benchmark(render_function, template, names)
     except Exception:
         warnings.warn(
             UserWarning(f"{request.node.name} benchmark raised an exception!!")
         )
+        return
+
+    # Profile separately from the benchmark, since pytest-benchmark can't pause cProfile
+    # on Python 3.12+ and the overhead would dominate the measurements.
+    if os.environ.get("MYSTACE_PROFILE"):
+        os.makedirs("cprofile_stats", exist_ok=True)
+        stats_path = f"cprofile_stats/{request.node.name}.cprofile"
+
+        with cProfile.Profile() as profile:
+            for _ in range(10):
+                render_function(template, names)
+        profile.dump_stats(stats_path)
+
+        with open(f"cprofile_stats/{request.node.name}.svg", "w") as svg_file:
+            subprocess.run(
+                [sys.executable, "-m", "flameprof", stats_path],
+                stdout=svg_file,
+                check=True,
+            )
 
 
 @pytest.mark.parametrize(
@@ -386,6 +431,7 @@ def _run_benchmark(
         generate_test_case_random(1),
         generate_test_case_simple_variables,
         generate_test_case_simple_sections,
+        generate_test_case_html_page,
     ],
 )
 @pytest.mark.parametrize("render_function_name", t.get_args(RenderFunctionT))

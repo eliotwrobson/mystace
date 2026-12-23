@@ -1,5 +1,3 @@
-#!/usr/bin/python
-# -*- coding: utf-8 -*-
 """
 Testing against the official mustache specs. From:
 https://github.com/mustache/spec
@@ -66,7 +64,7 @@ def test_mustache_spec(
     result = render_from_template(
         test_case["template"],
         test_case["data"],
-        partials=test_case.get("partials", None),
+        partials=test_case.get("partials"),
     )
 
     assert result == test_case["expected"], (

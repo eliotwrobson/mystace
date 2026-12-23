@@ -61,9 +61,9 @@ def _tag_not_closed_error(text: str, loc: int) -> ex.MystaceError:
 
 def mustache_tokenizer(
     text: str,
-    tags: t.Tuple[str, str] = (R"{{", R"}}"),
-    tag_locs: t.Optional[t.List[int]] = None,
-) -> t.List[TokenTuple]:
+    tags: tuple[str, str] = (R"{{", R"}}"),
+    tag_locs: list[int] | None = None,
+) -> list[TokenTuple]:
     """
     Split a template into tokens.
 
@@ -74,7 +74,7 @@ def mustache_tokenizer(
 
     If tag_locs is given, the location of each tag in the text is appended to it.
     """
-    res_list: t.List[TokenTuple] = []
+    res_list: list[TokenTuple] = []
     res_list_append = res_list.append  # Cache method lookup
     start_tag, end_tag = tags
     start_tag_len = len(start_tag)  # Cache length

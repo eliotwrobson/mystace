@@ -1,6 +1,3 @@
-#!/usr/bin/python
-# -*- coding: utf-8 -*-
-
 import copy
 import cProfile
 import math
@@ -28,14 +25,14 @@ RenderFunctionT = t.Literal[
     "mstache",
     "mystace-full",
 ]
-TestCaseT = t.Tuple[str, t.Dict[str, t.Any]]
+TestCaseT = tuple[str, dict[str, t.Any]]
 TestCaseGeneratorT = t.Callable[[int], TestCaseT]
 
 
 # TODO run these generated cases through a test fixture.
 def generate_test_case_long(n: int) -> TestCaseT:
     names = {f"thing{i}": i for i in range(n)}
-    template = "".join(r"{{" + name + "}}" for name in names.keys())
+    template = "".join(r"{{" + name + "}}" for name in names)
 
     return template, names
 
@@ -70,7 +67,7 @@ def generate_test_case_nested(n: int) -> TestCaseT:
         old_template, old_data = _runner(n // 2)
 
         curr_name = fake.unique.word()
-        data_dict: t.Dict = {
+        data_dict: dict = {
             curr_name: [copy.deepcopy(old_data), copy.deepcopy(old_data)]
         }
         template: str = (
@@ -129,7 +126,7 @@ def generate_test_case_random(seed: int) -> TestCaseGeneratorT:
         # Random object
         my_random = random.Random(seed)
 
-        names: t.Dict = {}
+        names: dict = {}
 
         def flatten_keys_from_scopes(scopes):
             def flatten_keys(scope):
@@ -160,10 +157,7 @@ def generate_test_case_random(seed: int) -> TestCaseGeneratorT:
                 else:
                     key.append(child)
                     scope = scope[child]
-            if is_section:
-                val = {}
-            else:
-                val = None
+            val = {} if is_section else None
             scope[name] = val
             key.append(name)
             return ".".join(key), val
@@ -178,7 +172,7 @@ def generate_test_case_random(seed: int) -> TestCaseGeneratorT:
                 )
 
                 section_sizes = [0] * num_sections
-                for i in range(n - num_template_items):
+                for _ in range(n - num_template_items):
                     section_sizes[my_random.randint(0, num_sections - 1)] += 1
 
                 while num_sections or num_template_items:
@@ -358,7 +352,7 @@ def _run_benchmark(
     request: t.Any,
 ) -> None:
     """Shared benchmark implementation for all test cases."""
-    template, names = test_case_generator(n)  # type: ignore
+    template, names = test_case_generator(n)
 
     if render_function_name == "mystace":
         # NOTE Benchmarking with this isn't totally cheating since some of these libraries
@@ -398,9 +392,10 @@ def _run_benchmark(
 
     try:
         benchmark(render_function, template, names)
-    except Exception:
+    # Some of the other libraries can't render every template
+    except Exception:  # noqa: BLE001
         warnings.warn(
-            UserWarning(f"{request.node.name} benchmark raised an exception!!")
+            f"{request.node.name} benchmark raised an exception!!", stacklevel=2
         )
         return
 
@@ -445,6 +440,8 @@ def test_large(
     n = 1_000
 
     # Set benchmark group based on test case generator name
-    benchmark.group = test_case_generator.__name__.replace("generate_test_case_", "")
+    benchmark.group = test_case_generator.__name__.replace(  # ty: ignore[missing-attribute]
+        "generate_test_case_", ""
+    )
 
     _run_benchmark(render_function_name, test_case_generator, n, benchmark, request)

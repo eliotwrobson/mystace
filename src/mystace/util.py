@@ -25,8 +25,7 @@ def is_whitespace(string: str) -> bool:
 
 
 def is_callable(val) -> bool:
-    # isinstance for collections.abc if too slow
-    return hasattr(val, "__call__")
+    return callable(val)
 
 
 def to_str(val: Any) -> str:

@@ -20,7 +20,7 @@ from mystace import (
 def test_mini() -> None:
     n = 10
     names = {f"thing{i}": i for i in range(n)}
-    template = "".join(R"{{" + name + R"}}" for name in names.keys())
+    template = "".join(R"{{" + name + R"}}" for name in names)
 
     expected = "".join(str(i) for i in range(n))
 
@@ -32,13 +32,11 @@ def test_mini() -> None:
 
 
 def test_unclosed_sections() -> None:
-    test1 = {"template": "{{# section }} oops {{/ wrong_section }}"}
+    with pytest.raises(StrayClosingTagError):
+        render_from_template("{{# section }} oops {{/ wrong_section }}")
 
-    test2 = {"template": "{{# section }} end of file"}
-
-    with pytest.raises(Exception):
-        render_from_template(**test1)  # type: ignore
-        render_from_template(**test2)  # type: ignore
+    with pytest.raises(MissingClosingTagError):
+        render_from_template("{{# section }} end of file")
 
 
 def test_unicode_basic() -> None:
@@ -403,7 +401,7 @@ def test_render_from_template_with_different_partials() -> None:
 
 def test_deep_recursion() -> None:
     depth = 5_000
-    data: t.Dict = {"child": None}
+    data: dict = {"child": None}
     for _ in range(depth):
         data = {"child": data}
 
@@ -437,7 +435,7 @@ def test_tab_indentation_after_same_partial_inline() -> None:
         ),
     ],
 )
-def test_newer_spec_cases(template: str, data: t.Dict, expected: str) -> None:
+def test_newer_spec_cases(template: str, data: dict, expected: str) -> None:
     assert render_from_template(template, data) == expected
 
 
@@ -480,8 +478,10 @@ def test_none_in_list_does_not_hide_outer_context() -> None:
         (
             "{{! c }}\n{{#a}}\n  {{x}}{{/b}}",
             StrayClosingTagError,
-            'Closing tag "b" (line 3, column 8) does not match '
-            'section "a" (line 2, column 1)',
+            (
+                'Closing tag "b" (line 3, column 8) does not match '
+                'section "a" (line 2, column 1)'
+            ),
         ),
         (
             "{{#a}}{{/a}}\n{{=<% %>=}}<%^b%><%#c%><%/c%>",
@@ -491,7 +491,7 @@ def test_none_in_list_does_not_hide_outer_context() -> None:
     ],
 )
 def test_error_messages(
-    template: str, error_type: t.Type[MystaceError], message: str
+    template: str, error_type: type[MystaceError], message: str
 ) -> None:
     for render in (
         render_from_template,
@@ -596,7 +596,7 @@ def test_get_key_not_in_dunder_dict_returns_attribute() -> None:
 # https://github.com/sakhezech/combustache/blob/main/tests/custom/test_bad_template.py
 def test_left_delimiter_eof() -> None:
     template = "{{"
-    data: t.Dict = {}
+    data: dict = {}
 
     with pytest.raises(MystaceError):
         render_from_template(template, data)
@@ -606,14 +606,14 @@ def test_left_delimiter_eof() -> None:
 def test_no_content_tag() -> None:
     # NOTE output differs from original test case.
     template = "{{}}"
-    data: t.Dict = {"": "stuff"}
+    data: dict = {"": "stuff"}
 
-    assert "stuff" == render_from_template(template, data)
+    assert render_from_template(template, data) == "stuff"
 
 
 def test_bad_delimiter() -> None:
     template = "{{= a a a =}}"
-    data: t.Dict = {}
+    data: dict = {}
 
     # Raises MystaceError because delimiter handling isn't fully implemented
     with pytest.raises(MystaceError):
@@ -622,7 +622,7 @@ def test_bad_delimiter() -> None:
 
 def test_section_not_closed() -> None:
     template = "{{#section}} hello"
-    data: t.Dict = {}
+    data: dict = {}
 
     with pytest.raises(MissingClosingTagError):
         render_from_template(template, data)
@@ -630,7 +630,7 @@ def test_section_not_closed() -> None:
 
 def test_stray_closing_tag() -> None:
     template = "{{/closing}} hello"
-    data: t.Dict = {}
+    data: dict = {}
 
     with pytest.raises(StrayClosingTagError):
         render_from_template(template, data)
@@ -702,7 +702,7 @@ def test_escape():
     ],
 )
 def test_empty_values(tag: str, value: t.Any, expected: str) -> None:
-    missing: t.List[str] = []
+    missing: list[str] = []
     for key, data in [("x", {"x": value}), ("a.x", {"a": {"x": value}}), (".", value)]:
         result = render_from_template(tag % key, data, on_missing_key=missing.append)
         assert result == expected
@@ -710,7 +710,7 @@ def test_empty_values(tag: str, value: t.Any, expected: str) -> None:
 
 
 def test_empty_collections_with_custom_stringify() -> None:
-    data: t.Dict = {"list": [], "dict": {}, "tuple": ()}
+    data: dict = {"list": [], "dict": {}, "tuple": ()}
     template = "{{list}}{{dict}}{{tuple}}"
     assert render_from_template(template, data, stringify=repr) == "[]{}()"
 
@@ -753,11 +753,11 @@ def test_value_without_bool() -> None:
         ("{{>p}}", {}, ["in_partial"]),
     ],
 )
-def test_on_missing_key(template: str, data: t.Dict, expected: t.List[str]) -> None:
+def test_on_missing_key(template: str, data: dict, expected: list[str]) -> None:
     partials = {"p": "{{in_partial}}"}
     renderer = MustacheRenderer.from_template(template, partials)
 
-    missing: t.List[str] = []
+    missing: list[str] = []
     result = renderer.render(data, on_missing_key=missing.append)
     assert missing == expected
     assert result == renderer.render(data)
@@ -785,19 +785,19 @@ def test_missing_data():
     data = {}
     expected = "Location: UNKNOWN."
 
-    out = render_from_template(template, data, missing_data=lambda: "UNKNOWN")
+    out = render_from_template(template, data, missing_data=lambda: "UNKNOWN")  # ty: ignore[unknown-argument]
     assert out == expected
 
     def raise_if_missing():
         raise ValueError("MISSING DATA")
 
     with pytest.raises(ValueError):
-        out = render_from_template(template, data, missing_data=raise_if_missing)
+        out = render_from_template(template, data, missing_data=raise_if_missing)  # ty: ignore[unknown-argument]
 
     # None is not missing data
     data = {"location": None}
     expected = "Location: ."
-    out = render_from_template(template, data, missing_data=lambda: "UNKNOWN")
+    out = render_from_template(template, data, missing_data=lambda: "UNKNOWN")  # ty: ignore[unknown-argument]
     assert out == expected
 
 
@@ -812,7 +812,7 @@ def test_missing_partial():
         template,
         data,
         partials,
-        missing_data=lambda: "(Partial failed to load!)",
+        missing_data=lambda: "(Partial failed to load!)",  # ty: ignore[unknown-argument]
     )
     assert out == expected
 
@@ -823,19 +823,25 @@ def test_missing_section():
     data = {"repos": []}
     expected = "List of your repos:"
     out = render_from_template(
-        template, data, missing_data=lambda: " you have no repos :("
+        template,
+        data,
+        missing_data=lambda: " you have no repos :(",  # ty: ignore[unknown-argument]
     )
     assert out == expected
     data = {"repos": None}
 
     out = render_from_template(
-        template, data, missing_data=lambda: " you have no repos :("
+        template,
+        data,
+        missing_data=lambda: " you have no repos :(",  # ty: ignore[unknown-argument]
     )
     assert out == expected
 
     data = {}
     expected = "List of your repos: you have no repos :("
     out = render_from_template(
-        template, data, missing_data=lambda: " you have no repos :("
+        template,
+        data,
+        missing_data=lambda: " you have no repos :(",  # ty: ignore[unknown-argument]
     )
     assert out == expected

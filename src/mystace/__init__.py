@@ -33,13 +33,13 @@ except ImportError:
     __version__ = "0.0.0+unknown"
 
 __all__ = [
-    "__version__",
-    "MystaceError",
     "DelimiterError",
     "MissingClosingTagError",
-    "StrayClosingTagError",
-    "create_mustache_tree",
-    "render_from_template",
     "MustacheRenderer",
+    "MystaceError",
+    "StrayClosingTagError",
+    "__version__",
+    "create_mustache_tree",
     "mustache_tokenizer",
+    "render_from_template",
 ]

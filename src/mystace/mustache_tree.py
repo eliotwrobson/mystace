@@ -46,22 +46,22 @@ class TagType(enum.Enum):
 
 
 class MustacheTreeNode:
-    __slots__ = ("tag_type", "data", "children", "indentation", "source")
+    __slots__ = ("children", "data", "indentation", "source", "tag_type")
 
     tag_type: TagType
     data: str
-    children: t.Optional[t.List[MustacheTreeNode]]
+    children: list[MustacheTreeNode] | None
     # The whitespace before a standalone partial. Empty for anything else.
     indentation: str
     # The template this tree was parsed from. Only set on root nodes.
-    source: t.Optional[str]
+    source: str | None
 
     def __init__(
         self,
         tag_type: TagType,
         data: str,
         indentation: str = "",
-        source: t.Optional[str] = None,
+        source: str | None = None,
     ) -> None:
         self.tag_type = tag_type
         self.data = data
@@ -131,9 +131,9 @@ _TAG_TYPE_TO_OP = {
 # Key for the implicit iterator ("."). Never equal to a key in user data.
 _CURRENT_CONTEXT: t.Any = object()
 
-ProgramT = t.List[t.Tuple[int, t.Any, t.Optional[t.Tuple[str, ...]], t.Any]]
+ProgramT = list[tuple[int, t.Any, tuple[str, ...] | None, t.Any]]
 # The enclosing contexts, as a linked list of (context, parent) pairs.
-ParentT = t.Optional[t.Tuple[ContextObjT, t.Any]]
+ParentT = tuple[ContextObjT, t.Any] | None
 
 _PartialT = t.TypeVar("_PartialT")
 
@@ -150,7 +150,7 @@ def _compile_tree(root: MustacheTreeNode) -> ProgramT:
 
     while work_stack:
         ops, nodes = work_stack[-1]
-        literals: t.List[str] = []
+        literals: list[str] = []
 
         for node in nodes:
             tag_type = node.tag_type
@@ -167,7 +167,7 @@ def _compile_tree(root: MustacheTreeNode) -> ProgramT:
                 continue
 
             key: t.Any = node.data
-            rest: t.Optional[t.Tuple[str, ...]] = None
+            rest: tuple[str, ...] | None = None
             if key == ".":
                 key = _CURRENT_CONTEXT
             elif "." in key:
@@ -192,12 +192,12 @@ def _compile_tree(root: MustacheTreeNode) -> ProgramT:
 class _Template:
     """A compiled template, along with its indented variants for use as a partial."""
 
-    __slots__ = ("program", "source", "indented_programs")
+    __slots__ = ("indented_programs", "program", "source")
 
     def __init__(self, tree: MustacheTreeNode) -> None:
         self.program = _compile_tree(tree)
         self.source = tree.source
-        self.indented_programs: t.Dict[str, ProgramT] = {}
+        self.indented_programs: dict[str, ProgramT] = {}
 
     def get_program(self, indentation: str) -> ProgramT:
         """
@@ -228,10 +228,10 @@ def _get_cached_template(source: str) -> _Template:
 
 
 def _compile_partials(
-    partials: t.Dict[str, str], compile_fn: t.Callable[[str], _PartialT]
-) -> t.Dict[str, _PartialT]:
+    partials: dict[str, str], compile_fn: t.Callable[[str], _PartialT]
+) -> dict[str, _PartialT]:
     """Compile each partial, adding the name of the partial to any errors."""
-    res: t.Dict[str, _PartialT] = {}
+    res: dict[str, _PartialT] = {}
     for name, source in partials.items():
         try:
             res[name] = compile_fn(source)
@@ -254,7 +254,7 @@ def _lookup_in_parents(key: t.Any, context: ContextObjT, parent: ParentT) -> t.A
     return None
 
 
-def _lookup_rest(value: t.Any, rest: t.Tuple[str, ...]) -> t.Any:
+def _lookup_rest(value: t.Any, rest: tuple[str, ...]) -> t.Any:
     """Resolve the remaining parts of a dotted key."""
     # TODO I think this is where changes need to be made if we want to
     # support lambdas.
@@ -262,7 +262,7 @@ def _lookup_rest(value: t.Any, rest: t.Tuple[str, ...]) -> t.Any:
         if isinstance(value, list) or type(value) is tuple:
             try:
                 value = value[int(key)]
-            except Exception:
+            except (IndexError, ValueError):
                 return None
         elif isinstance(value, dict) and key in value:
             value = value[key]
@@ -274,7 +274,7 @@ def _lookup_rest(value: t.Any, rest: t.Tuple[str, ...]) -> t.Any:
 
 def _is_missing(
     key: t.Any,
-    rest: t.Optional[t.Tuple[str, ...]],
+    rest: tuple[str, ...] | None,
     context: ContextObjT,
     parent: ParentT,
 ) -> bool:
@@ -298,7 +298,7 @@ def _is_missing(
     if isinstance(value, list) or type(value) is tuple:
         try:
             value[int(last_key)]
-        except Exception:
+        except (IndexError, ValueError):
             return True
         return False
 
@@ -307,15 +307,15 @@ def _is_missing(
 
 def _render(
     program: ProgramT,
-    get_partial: t.Callable[[str], t.Optional[_Template]],
+    get_partial: t.Callable[[str], _Template | None],
     context: ContextObjT,
     stringify: t.Callable[[t.Any], str],
     html_escape_fn: t.Callable[[str], str],
-    on_missing_key: t.Optional[t.Callable[[str], object]],
+    on_missing_key: t.Callable[[str], object] | None,
 ) -> str:
     # This uses an explicit stack instead of recursion because recursive partials can
     # nest as deeply as the data does, which could exceed the recursion limit.
-    res_list: t.List[str] = []
+    res_list: list[str] = []
     res_list_append = res_list.append  # Cache method lookup
     parent: ParentT = None
     ops = iter(program)
@@ -325,7 +325,7 @@ def _render(
 
     # What to go back to after the current program: the remaining ops, their context,
     # and for lists, the section body and the items that still need to be rendered.
-    stack: t.List[t.Tuple[t.Any, ContextObjT, ParentT, t.Any, t.Any]] = []
+    stack: list[tuple[t.Any, ContextObjT, ParentT, t.Any, t.Any]] = []
 
     while True:
         for op, key, rest, arg in ops:
@@ -401,7 +401,7 @@ def _render(
 
             _, _, _, body, items = stack[-1]
             if items is not None:
-                for context in items:
+                for context in items:  # noqa: B007 (used after the loop)
                     ops = iter(body)
                     break
                 else:
@@ -412,13 +412,13 @@ def _render(
 
 class MustacheRenderer:
     mustache_tree: MustacheTreeNode
-    partials_dict: t.Dict[str, MustacheTreeNode]
-    __slots__ = ("mustache_tree", "partials_dict", "_template", "_partial_templates")
+    partials_dict: dict[str, MustacheTreeNode]
+    __slots__ = ("_partial_templates", "_template", "mustache_tree", "partials_dict")
 
     def __init__(
         self,
         mustache_tree: MustacheTreeNode,
-        partials_dict: t.Optional[t.Dict[str, MustacheTreeNode]] = None,
+        partials_dict: dict[str, MustacheTreeNode] | None = None,
     ) -> None:
         assert mustache_tree.tag_type is TagType.ROOT
         self.mustache_tree = mustache_tree
@@ -433,9 +433,9 @@ class MustacheRenderer:
 
         self._template = _Template(mustache_tree)
         # Compiled on first use, along with the tree each one was compiled from
-        self._partial_templates: t.Dict[str, t.Tuple[MustacheTreeNode, _Template]] = {}
+        self._partial_templates: dict[str, tuple[MustacheTreeNode, _Template]] = {}
 
-    def _get_partial(self, name: str) -> t.Optional[_Template]:
+    def _get_partial(self, name: str) -> _Template | None:
         tree = self.partials_dict.get(name)
         if tree is None:
             return None
@@ -454,7 +454,7 @@ class MustacheRenderer:
         stringify: t.Callable[[t.Any], str] = str,
         html_escape_fn: t.Callable[[str], str] = html_escape,
         *,
-        on_missing_key: t.Optional[t.Callable[[str], object]] = None,
+        on_missing_key: t.Callable[[str], object] | None = None,
     ) -> str:
         """
         Render the template.
@@ -473,9 +473,9 @@ class MustacheRenderer:
 
     @classmethod
     def from_template(
-        cls: t.Type[te.Self],
+        cls: type[te.Self],
         template_str: str,
-        partials: t.Optional[t.Dict[str, str]] = None,
+        partials: dict[str, str] | None = None,
     ) -> te.Self:
         partials_tree_dict = None
 
@@ -488,7 +488,7 @@ class MustacheRenderer:
 
 
 def handle_final_line_clear(
-    token_list: t.List, target_tokens: t.Tuple[TokenType, ...]
+    token_list: list[TokenTuple], target_tokens: tuple[TokenType, ...]
 ) -> None:
     if len(token_list) >= 2 and token_list[-1][0] in target_tokens:
         prev_type, prev_data, _ = token_list[-2]
@@ -511,11 +511,11 @@ def handle_final_line_clear(
 
 
 def process_raw_token_list(
-    raw_token_list: t.List[TokenTuple],
-) -> t.List[TokenTuple]:
+    raw_token_list: list[TokenTuple],
+) -> list[TokenTuple]:
     """Remove the whitespace around tags that are alone on their line."""
-    indices_to_delete: t.Set[int] = set()
-    prev_type: t.Optional[TokenType] = None
+    indices_to_delete: set[int] = set()
+    prev_type: TokenType | None = None
 
     for i, (token_type, token_data, _) in enumerate(raw_token_list):
         # Look for a whitespace literal going onto the next line, where the previous
@@ -572,12 +572,12 @@ def _section_error(text: str) -> MystaceError:
     Tokens don't include their location, so find the mismatch again while keeping track
     of it. This way, valid templates don't pay for it.
     """
-    tag_locs: t.List[int] = []
+    tag_locs: list[int] = []
     tokens = mustache_tokenizer(text, tag_locs=tag_locs)
     tags = [token for token in tokens if token.type is not TokenType.LITERAL]
-    open_sections: t.List[t.Tuple[str, str]] = []
+    open_sections: list[tuple[str, str]] = []
 
-    for (token_type, name, _), loc in zip(tags, tag_locs):
+    for (token_type, name, _), loc in zip(tags, tag_locs, strict=True):
         if token_type in (TokenType.SECTION, TokenType.INVERTED_SECTION):
             open_sections.append((name, describe_location(text, loc)))
         elif token_type is TokenType.END_SECTION:
@@ -599,7 +599,7 @@ def _section_error(text: str) -> MystaceError:
 
 def create_mustache_tree(thing: str) -> MustacheTreeNode:
     root = MustacheTreeNode(TagType.ROOT, "", source=thing)
-    work_stack: t.Deque[MustacheTreeNode] = deque([root])
+    work_stack: deque[MustacheTreeNode] = deque([root])
     work_stack_append = work_stack.append  # Cache method lookup
     work_stack_pop = work_stack.pop  # Cache method lookup
 
@@ -673,11 +673,11 @@ def create_mustache_tree(thing: str) -> MustacheTreeNode:
 def render_from_template(
     template: str,
     data: ContextObjT = None,
-    partials: t.Optional[t.Dict[str, str]] = None,
+    partials: dict[str, str] | None = None,
     stringify: t.Callable[[t.Any], str] = str,
     html_escape_fn: t.Callable[[str], str] = html_escape,
     *,
-    on_missing_key: t.Optional[t.Callable[[str], object]] = None,
+    on_missing_key: t.Callable[[str], object] | None = None,
 ) -> str:
     """
     Render a template, using a cache of recently used templates.
@@ -686,7 +686,7 @@ def render_from_template(
     or section uses a key that isn't in the data. Its return value is ignored.
     """
     # The compiled templates never leave this function, so sharing them is safe.
-    partial_templates: t.Dict[str, _Template] = {}
+    partial_templates: dict[str, _Template] = {}
     if partials is not None:
         partial_templates = _compile_partials(partials, _get_cached_template)
 

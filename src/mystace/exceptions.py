@@ -8,8 +8,6 @@ class MystaceError(Exception):
     closing delimiter.
     """
 
-    pass
-
 
 class NodeHasNoChildren(MystaceError):
     """
@@ -17,15 +15,11 @@ class NodeHasNoChildren(MystaceError):
     have any.
     """
 
-    pass
-
 
 class DelimiterError(MystaceError):
     """
     A delimiter tag contents are wrong.
     """
-
-    pass
 
 
 class MissingClosingTagError(MystaceError):
@@ -33,12 +27,8 @@ class MissingClosingTagError(MystaceError):
     A closing tag for an opened tag is not found.
     """
 
-    pass
-
 
 class StrayClosingTagError(MystaceError):
     """
     A closing tag for an unopened tag is found.
     """
-
-    pass

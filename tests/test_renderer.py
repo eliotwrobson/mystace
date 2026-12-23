@@ -116,7 +116,6 @@ def test_unicode_inside_list() -> None:
 
 
 def test_falsy() -> None:
-    # NOTE the expected output differs from the original test case
     # https://github.com/noahmorrison/chevron/blob/main/test_spec.py#L178
     args = {
         "template": "{{null}}{{false}}{{list}}{{dict}}{{zero}}",
@@ -124,7 +123,7 @@ def test_falsy() -> None:
     }
 
     result = render_from_template(**args)  # type: ignore
-    expected = R"False[]{}0"
+    expected = "False0"
 
     assert result == expected
 
@@ -681,6 +680,58 @@ def test_escape():
 
     out = render_from_template(template, data, html_escape_fn=escape_quotes)
     assert out == expected
+
+
+@pytest.mark.parametrize("tag", ["{{%s}}", "{{{%s}}}", "{{&%s}}"])
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ([], ""),
+        ({}, ""),
+        ((), ""),
+        (None, ""),
+        ("", ""),
+        (0, "0"),
+        (0.0, "0.0"),
+        (False, "False"),
+        ([0], "[0]"),
+        ([[]], "[[]]"),
+        ({1: []}, "{1: []}"),
+        ((0,), "(0,)"),
+        ("[]", "[]"),
+    ],
+)
+def test_empty_values(tag: str, value: t.Any, expected: str) -> None:
+    missing: t.List[str] = []
+    for key, data in [("x", {"x": value}), ("a.x", {"a": {"x": value}}), (".", value)]:
+        result = render_from_template(tag % key, data, on_missing_key=missing.append)
+        assert result == expected
+    assert missing == []
+
+
+def test_empty_collections_with_custom_stringify() -> None:
+    data: t.Dict = {"list": [], "dict": {}, "tuple": ()}
+    template = "{{list}}{{dict}}{{tuple}}"
+    assert render_from_template(template, data, stringify=repr) == "[]{}()"
+
+
+def test_empty_collections_in_sections() -> None:
+    # Falsy items are still iterated over
+    data = {"items": [[], {}, 0, None, 1], "empty": []}
+    template = "{{#items}}({{.}}){{/items}}{{#empty}}a{{/empty}}{{^empty}}b{{/empty}}"
+    assert render_from_template(template, data) == "()()(0)()(1)b"
+
+
+def test_value_without_bool() -> None:
+    # For example, NumPy arrays
+    class NoBool:
+        def __bool__(self) -> bool:
+            raise ValueError
+
+        def __str__(self) -> str:
+            return "value"
+
+    assert render_from_template("{{x}}", {"x": NoBool()}) == "value"
 
 
 @pytest.mark.parametrize(

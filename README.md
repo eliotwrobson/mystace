@@ -185,6 +185,12 @@ result = mystace.render_from_template(
 # Output: 'Value: true'
 ```
 
+### Empty values
+
+`None` and empty lists, dicts, and tuples render as an empty string. Other falsy values,
+like `0` and `False`, render as usual. A custom `stringify` function is still called for
+empty collections, so it can render them differently.
+
 ### Missing keys
 
 Keys that aren't in the data render as an empty string. To find out about them, pass

@@ -319,6 +319,9 @@ def _render(
     res_list_append = res_list.append  # Cache method lookup
     parent: ParentT = None
     ops = iter(program)
+    # Types that render as nothing when empty. A custom stringify function gets to decide
+    # how to render them instead.
+    skip_empty_types = (list, dict, tuple) if stringify is str else ()
 
     # What to go back to after the current program: the remaining ops, their context,
     # and for lists, the section body and the items that still need to be rendered.
@@ -355,6 +358,15 @@ def _render(
 
             if op <= _OP_VARIABLE_RAW:
                 if value is not None:
+                    # Most values are strings, so rule those out first. The type has to be
+                    # checked before the value, since not every object works as a bool.
+                    if (
+                        type(value) is not str
+                        and isinstance(value, skip_empty_types)
+                        and not value
+                    ):
+                        continue
+
                     str_content = stringify(value)
                     if str_content:
                         if op == _OP_VARIABLE:

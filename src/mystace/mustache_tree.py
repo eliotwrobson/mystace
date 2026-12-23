@@ -272,12 +272,46 @@ def _lookup_rest(value: t.Any, rest: t.Tuple[str, ...]) -> t.Any:
     return value
 
 
+def _is_missing(
+    key: t.Any,
+    rest: t.Optional[t.Tuple[str, ...]],
+    context: ContextObjT,
+    parent: ParentT,
+) -> bool:
+    """
+    Check if a key that was looked up as None doesn't exist, as opposed to it existing
+    with a value of None. Only used for on_missing_key, to keep regular lookups fast.
+    """
+    if key is _CURRENT_CONTEXT:
+        return False
+
+    while not (isinstance(context, dict) and key in context):
+        if parent is None:
+            return True
+        context, parent = parent
+
+    if rest is None:
+        return False
+
+    *path, last_key = rest
+    value = _lookup_rest(context[key], tuple(path))
+    if isinstance(value, list) or type(value) is tuple:
+        try:
+            value[int(last_key)]
+        except Exception:
+            return True
+        return False
+
+    return not (isinstance(value, dict) and last_key in value)
+
+
 def _render(
     program: ProgramT,
     get_partial: t.Callable[[str], t.Optional[_Template]],
     context: ContextObjT,
     stringify: t.Callable[[t.Any], str],
     html_escape_fn: t.Callable[[str], str],
+    on_missing_key: t.Optional[t.Callable[[str], object]],
 ) -> str:
     # This uses an explicit stack instead of recursion because recursive partials can
     # nest as deeply as the data does, which could exceed the recursion limit.
@@ -311,6 +345,13 @@ def _render(
                 value = _lookup_in_parents(key, context, parent)
             if rest is not None and value is not None:
                 value = _lookup_rest(value, rest)
+
+            if (
+                value is None
+                and on_missing_key is not None
+                and _is_missing(key, rest, context, parent)
+            ):
+                on_missing_key(key if rest is None else ".".join((key, *rest)))
 
             if op <= _OP_VARIABLE_RAW:
                 if value is not None:
@@ -400,9 +441,22 @@ class MustacheRenderer:
         data: ContextObjT,
         stringify: t.Callable[[t.Any], str] = str,
         html_escape_fn: t.Callable[[str], str] = html_escape,
+        *,
+        on_missing_key: t.Optional[t.Callable[[str], object]] = None,
     ) -> str:
+        """
+        Render the template.
+
+        If given, on_missing_key is called with the name of the key each time a variable
+        or section uses a key that isn't in the data. Its return value is ignored.
+        """
         return _render(
-            self._template.program, self._get_partial, data, stringify, html_escape_fn
+            self._template.program,
+            self._get_partial,
+            data,
+            stringify,
+            html_escape_fn,
+            on_missing_key,
         )
 
     @classmethod
@@ -610,7 +664,15 @@ def render_from_template(
     partials: t.Optional[t.Dict[str, str]] = None,
     stringify: t.Callable[[t.Any], str] = str,
     html_escape_fn: t.Callable[[str], str] = html_escape,
+    *,
+    on_missing_key: t.Optional[t.Callable[[str], object]] = None,
 ) -> str:
+    """
+    Render a template, using a cache of recently used templates.
+
+    If given, on_missing_key is called with the name of the key each time a variable
+    or section uses a key that isn't in the data. Its return value is ignored.
+    """
     # The compiled templates never leave this function, so sharing them is safe.
     partial_templates: t.Dict[str, _Template] = {}
     if partials is not None:
@@ -622,4 +684,5 @@ def render_from_template(
         data,
         stringify,
         html_escape_fn,
+        on_missing_key,
     )

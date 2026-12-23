@@ -185,6 +185,28 @@ result = mystace.render_from_template(
 # Output: 'Value: true'
 ```
 
+### Missing keys
+
+Keys that aren't in the data render as an empty string. To find out about them, pass
+`on_missing_key`, which is called with the name of the key each time a variable or section
+uses one that doesn't exist. Keys with a value of `None` aren't considered missing.
+
+```python
+import sys
+
+import mystace
+
+result = mystace.render_from_template(
+    'Hello, {{ user.name }}!',
+    {'user': {}},
+    on_missing_key=lambda key: print(f'Missing key: {key}', file=sys.stderr)
+)
+# Output: 'Hello, !'
+# Prints 'Missing key: user.name'
+```
+
+To make missing keys an error, raise an exception from the callback.
+
 ## Development
 
 This project uses [uv](https://github.com/astral-sh/uv) for dependency management:

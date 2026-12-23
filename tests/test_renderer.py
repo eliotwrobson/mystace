@@ -683,8 +683,51 @@ def test_escape():
     assert out == expected
 
 
-# TODO give a default option that is to emit a warning, or do whatever chevron does
-# https://github.com/noahmorrison/chevron/blob/main/chevron/renderer.py#L95
+@pytest.mark.parametrize(
+    "template,data,expected",
+    [
+        ("{{x}}{{{y}}}{{&z}}", {}, ["x", "y", "z"]),
+        ("{{#x}}a{{y}}{{/x}}{{^z}}b{{/z}}", {}, ["x", "z"]),
+        # Existing keys aren't missing, even if they're falsy
+        ("{{a}}{{#a}}{{/a}}{{^a}}{{/a}}{{.}}", {"a": None}, []),
+        ("{{a}}{{b}}{{c}}{{d}}", {"a": "", "b": 0, "c": [], "d": False}, []),
+        ("{{a.b}}{{l.0}}{{t.0}}", {"a": {"b": None}, "l": [None], "t": (None,)}, []),
+        # Dotted keys
+        ("{{a.b}}{{a.b.c}}{{x.y}}", {"a": {}}, ["a.b", "a.b.c", "x.y"]),
+        ("{{a.b}}{{b.c}}", {"a": None, "b": 1}, ["a.b", "b.c"]),
+        ("{{l.1}}{{l.x}}{{t.1}}", {"l": [1], "t": (1,)}, ["l.1", "l.x", "t.1"]),
+        # Outer contexts are searched, and each use in a list is reported
+        ("{{#l}}{{x}}{{y}}{{/l}}", {"l": [{}, {"y": 1}, 2], "x": None}, ["y", "y"]),
+        ("{{#l}}{{.}}{{/l}}", {"l": [None]}, []),
+        ("{{>p}}", {}, ["in_partial"]),
+    ],
+)
+def test_on_missing_key(template: str, data: t.Dict, expected: t.List[str]) -> None:
+    partials = {"p": "{{in_partial}}"}
+    renderer = MustacheRenderer.from_template(template, partials)
+
+    missing: t.List[str] = []
+    result = renderer.render(data, on_missing_key=missing.append)
+    assert missing == expected
+    assert result == renderer.render(data)
+
+    missing = []
+    result = render_from_template(
+        template, data, partials, on_missing_key=missing.append
+    )
+    assert missing == expected
+    assert result == renderer.render(data)
+
+
+def test_on_missing_key_raises() -> None:
+    def raise_error(key: str) -> None:
+        raise KeyError(key)
+
+    with pytest.raises(KeyError, match="foo.bar"):
+        render_from_template("{{foo.bar}}", {}, on_missing_key=raise_error)
+
+
+# TODO support replacing missing data with a default value
 @pytest.mark.xfail
 def test_missing_data():
     template = "Location: {{location}}."

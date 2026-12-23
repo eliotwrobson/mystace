@@ -15,6 +15,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Check all JSON syntax
-        uses: limitusus/json-syntax-check@v1.0.3
+        uses: limitusus/json-syntax-check@v2.0.3
         with:
           pattern: "\\.json$"

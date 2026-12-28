@@ -12,6 +12,7 @@ from mystace import (
     create_mustache_tree,
     render_from_template,
 )
+from mystace.util import html_escape
 
 # TODO get test cases from here https://gitlab.com/ergoithz/ustache/-/blob/master/tests.py?ref_type=heads
 # and here https://github.com/michaelrccurtis/moosetash/blob/main/tests/test_context.py
@@ -720,6 +721,52 @@ def test_empty_collections_in_sections() -> None:
     data = {"items": [[], {}, 0, None, 1], "empty": []}
     template = "{{#items}}({{.}}){{/items}}{{#empty}}a{{/empty}}{{^empty}}b{{/empty}}"
     assert render_from_template(template, data) == "()()(0)()(1)b"
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        (True, "<text>"),
+        ({"a": 1}, "<text>"),
+        ([1, 0, None], "<texttexttext>"),
+        ((1, 2), "<texttext>"),
+        ([], "<>"),
+        (False, "<>"),
+        (None, "<>"),
+    ],
+)
+def test_section_with_only_text(value: t.Any, expected: str) -> None:
+    assert render_from_template("<{{#x}}text{{/x}}>", {"x": value}) == expected
+
+
+def test_nested_sections_restore_context() -> None:
+    template = (
+        "{{#a}}[{{x}}{{#b}}({{x}}{{^c}}-{{/c}}{{#c}}{{x}}{{>p}},{{/c}}{{x}}){{/b}}"
+        "{{^b}}none{{/b}}{{x}}]{{/a}}{{x}}"
+    )
+    data = {
+        "x": 0,
+        "a": [
+            {"x": 1, "b": {"x": 2, "c": [{"x": 3}, {}, {"x": 4}]}},
+            {"x": 5, "b": [{"x": 6}, 7]},
+            {"b": []},
+        ],
+    }
+    partials = {"p": "{{#x}}<{{.}}>{{/x}}"}
+    expected = "[1(23<3>,2<2>,4<4>,2)1][5(6-6)(5-5)5][0none0]0"
+    assert render_from_template(template, data, partials) == expected
+
+
+@pytest.mark.parametrize("value,expected", [(5, "5!"), ("<", "&lt;!"), (True, "True!")])
+def test_custom_functions_are_always_called(value: t.Any, expected: str) -> None:
+    # The default functions are skipped for some values, but custom ones never are
+    result = render_from_template(
+        "{{x}}", {"x": value}, html_escape_fn=lambda s: html_escape(s) + "!"
+    )
+    assert result == expected
+
+    result = render_from_template("{{{x}}}", {"x": value}, stringify=lambda _: "a")
+    assert result == "a"
 
 
 def test_value_without_bool() -> None:

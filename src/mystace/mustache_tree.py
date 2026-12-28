@@ -45,6 +45,9 @@ class TagType(enum.Enum):
     VARIABLE_RAW = 7
 
 
+_TAG_TYPES_WITH_CHILDREN = (TagType.ROOT, TagType.SECTION, TagType.INVERTED_SECTION)
+
+
 class MustacheTreeNode:
     __slots__ = ("children", "data", "indentation", "source", "tag_type")
 
@@ -68,22 +71,7 @@ class MustacheTreeNode:
         self.indentation = indentation
         self.source = source
 
-        # ROOT = -1
-        # LITERAL = 0
-        # SECTION = 2
-        # INVERTED_SECTION = 3
-        # PARTIAL = 5
-        # VARIABLE = 6
-        # VARIABLE_RAW = 7
-
-        if tag_type in (
-            TagType.ROOT,
-            TagType.SECTION,
-            TagType.INVERTED_SECTION,
-        ):
-            self.children = []
-        else:
-            self.children = None
+        self.children = [] if tag_type in _TAG_TYPES_WITH_CHILDREN else None
 
     def recursive_display(self) -> str:
         res_str = self.__repr__() + "\n"
@@ -109,17 +97,30 @@ class MustacheTreeNode:
 
 
 # Rendering doesn't walk the tree directly. Each tree is first flattened into a program:
-# a list of (op, key, rest, arg) tuples with adjacent literals merged and keys pre-split.
-# For the key "a.b.c", key is "a" and rest is ("b", "c"), or None for undotted keys.
+# a list of (op, prefix, key, rest, arg) tuples. Sections aren't nested. Instead, their
+# body is between a section op and an end op, and rendering jumps between the two.
 #
-# arg is the text for literals, the program for the section body for sections, and the
-# indentation for partials.
-_OP_LITERAL = 0
-_OP_VARIABLE = 1
-_OP_VARIABLE_RAW = 2
-_OP_SECTION = 3
-_OP_INVERTED_SECTION = 4
-_OP_PARTIAL = 5
+# prefix is the text before the tag. Having it on the op means that text doesn't need ops
+# of its own, except at the end of a template or inverted section.
+#
+# Keys are already split. For "a.b.c", key is "a" and rest is ("b", "c"), or None for
+# undotted keys.
+#
+# arg depends on the op:
+#   - Sections: The index after the section, to skip it
+#   - Text sections: The text in the section
+#   - Section ends: The index of the start of the section's body, to repeat it
+#   - Partials: The indentation
+#
+# The ops that look up a key have to come first, and variables before sections.
+_OP_VARIABLE = 0
+_OP_VARIABLE_RAW = 1
+_OP_SECTION = 2
+_OP_INVERTED_SECTION = 3
+_OP_TEXT_SECTION = 4  # A section that only contains text
+_OP_SECTION_END = 5
+_OP_TEXT = 6
+_OP_PARTIAL = 7
 
 _TAG_TYPE_TO_OP = {
     TagType.SECTION: _OP_SECTION,
@@ -131,9 +132,14 @@ _TAG_TYPE_TO_OP = {
 # Key for the implicit iterator ("."). Never equal to a key in user data.
 _CURRENT_CONTEXT: t.Any = object()
 
-ProgramT = list[tuple[int, t.Any, tuple[str, ...] | None, t.Any]]
-# The enclosing contexts, as a linked list of (context, parent) pairs.
-ParentT = tuple[ContextObjT, t.Any] | None
+ProgramT = list[tuple[int, str, t.Any, tuple[str, ...] | None, t.Any]]
+# The enclosing contexts, as a linked list. This is also the stack of open sections, so
+# each one has everything needed to go back to it: its context, its parent, its dict to
+# look up keys in, and the remaining items if the section inside of it is for a list.
+ParentT = tuple[ContextObjT, t.Any, dict, t.Any] | None
+
+# Used to look up keys in contexts that aren't dicts
+_EMPTY_DICT: dict = {}
 
 _PartialT = t.TypeVar("_PartialT")
 
@@ -146,24 +152,24 @@ def _compile_tree(root: MustacheTreeNode) -> ProgramT:
     """Flatten a tree into a program. Iterative, so nesting depth isn't limited."""
     assert root.children is not None
     program: ProgramT = []
-    work_stack = [(program, iter(root.children))]
+    text: list[str] = []
+    # The index of the op for each open section, and its remaining nodes
+    work_stack = [(-1, iter(root.children))]
 
     while work_stack:
-        ops, nodes = work_stack[-1]
-        literals: list[str] = []
+        section_index, nodes = work_stack[-1]
 
         for node in nodes:
             tag_type = node.tag_type
             if tag_type is TagType.LITERAL:
-                literals.append(node.data)
+                text.append(node.data)
                 continue
 
-            if literals:
-                ops.append((_OP_LITERAL, None, None, "".join(literals)))
-                literals = []
+            prefix = "".join(text)
+            text.clear()
 
             if tag_type is TagType.PARTIAL:
-                ops.append((_OP_PARTIAL, node.data, None, node.indentation))
+                program.append((_OP_PARTIAL, prefix, node.data, None, node.indentation))
                 continue
 
             key: t.Any = node.data
@@ -174,17 +180,38 @@ def _compile_tree(root: MustacheTreeNode) -> ProgramT:
                 key, *rest_list = key.split(".")
                 rest = tuple(rest_list)
 
-            if node.children is None:
-                ops.append((_TAG_TYPE_TO_OP[tag_type], key, rest, None))
-            else:
-                body: ProgramT = []
-                ops.append((_TAG_TYPE_TO_OP[tag_type], key, rest, body))
-                work_stack.append((body, iter(node.children)))
+            program.append((_TAG_TYPE_TO_OP[tag_type], prefix, key, rest, None))
+            if node.children is not None:
+                work_stack.append((len(program) - 1, iter(node.children)))
                 break
         else:
-            if literals:
-                ops.append((_OP_LITERAL, None, None, "".join(literals)))
             work_stack.pop()
+            remaining_text = "".join(text)
+            text.clear()
+
+            if section_index == -1:
+                if remaining_text:
+                    program.append((_OP_TEXT, remaining_text, None, None, None))
+                continue
+
+            # Now that the end of the section is known, finish its op
+            op, prefix, key, rest, _ = program[section_index]
+            body_index = section_index + 1
+            arg: t.Any
+
+            if op == _OP_SECTION and len(program) == body_index:
+                op = _OP_TEXT_SECTION
+                arg = remaining_text
+            else:
+                if op == _OP_SECTION:
+                    program.append(
+                        (_OP_SECTION_END, remaining_text, None, None, body_index)
+                    )
+                elif remaining_text:
+                    program.append((_OP_TEXT, remaining_text, None, None, None))
+                arg = len(program)
+
+            program[section_index] = (op, prefix, key, rest, arg)
 
     return program
 
@@ -247,7 +274,7 @@ def _lookup_in_parents(key: t.Any, context: ContextObjT, parent: ParentT) -> t.A
         return context
 
     while parent is not None:
-        context, parent = parent
+        context, parent, _, _ = parent
         if isinstance(context, dict) and key in context:
             return context[key]
 
@@ -288,7 +315,7 @@ def _is_missing(
     while not (isinstance(context, dict) and key in context):
         if parent is None:
             return True
-        context, parent = parent
+        context, parent, _, _ = parent
 
     if rest is None:
         return False
@@ -313,101 +340,132 @@ def _render(
     html_escape_fn: t.Callable[[str], str],
     on_missing_key: t.Callable[[str], object] | None,
 ) -> str:
-    # This uses an explicit stack instead of recursion because recursive partials can
-    # nest as deeply as the data does, which could exceed the recursion limit.
+    # This doesn't use recursion because recursive partials can nest as deeply as the
+    # data does, which could exceed the recursion limit.
     res_list: list[str] = []
     res_list_append = res_list.append  # Cache method lookup
-    parent: ParentT = None
-    ops = iter(program)
+
+    # The default functions are handled inline when possible, to avoid calling them
+    default_stringify = stringify is str
+    default_escape = html_escape_fn is html_escape
     # Types that render as nothing when empty. A custom stringify function gets to decide
     # how to render them instead.
-    skip_empty_types = (list, dict, tuple) if stringify is str else ()
+    skip_empty_types = (list, dict, tuple) if default_stringify else ()
 
-    # What to go back to after the current program: the remaining ops, their context,
-    # and for lists, the section body and the items that still need to be rendered.
-    stack: list[tuple[t.Any, ContextObjT, ParentT, t.Any, t.Any]] = []
+    parent: ParentT = None
+    # The context if it's a dict, so that this only needs to be checked once per context
+    context_dict = context if isinstance(context, dict) else _EMPTY_DICT
+
+    # List iterators can be moved to another index, which allows for jumping in the loop
+    ops: t.Any = iter(program)
+    jump = ops.__setstate__
+    # The remaining ops of the templates that rendered the current partial
+    partial_stack: list[t.Any] = []
 
     while True:
-        for op, key, rest, arg in ops:
-            if op == _OP_LITERAL:
-                res_list_append(arg)
-                continue
+        for op, prefix, key, rest, arg in ops:
+            if prefix:
+                res_list_append(prefix)
 
-            if op == _OP_PARTIAL:
-                partial = get_partial(key)
-                if partial is None:
-                    continue
-                stack.append((ops, context, parent, None, None))
-                ops = iter(partial.get_program(arg))
-                break
+            if op <= _OP_TEXT_SECTION:
+                # Usually the key is in the innermost context, so avoid a function call
+                if key in context_dict:
+                    value = context_dict[key]
+                else:
+                    value = _lookup_in_parents(key, context, parent)
+                if rest is not None and value is not None:
+                    value = _lookup_rest(value, rest)
 
-            # Usually the key is in the innermost context, so avoid a function call
-            if isinstance(context, dict) and key in context:
-                value = context[key]
-            else:
-                value = _lookup_in_parents(key, context, parent)
-            if rest is not None and value is not None:
-                value = _lookup_rest(value, rest)
+                if (
+                    value is None
+                    and on_missing_key is not None
+                    and _is_missing(key, rest, context, parent)
+                ):
+                    on_missing_key(key if rest is None else ".".join((key, *rest)))
 
-            if (
-                value is None
-                and on_missing_key is not None
-                and _is_missing(key, rest, context, parent)
-            ):
-                on_missing_key(key if rest is None else ".".join((key, *rest)))
-
-            if op <= _OP_VARIABLE_RAW:
-                if value is not None:
-                    # Most values are strings, so rule those out first. The type has to be
-                    # checked before the value, since not every object works as a bool.
-                    if (
-                        type(value) is not str
-                        and isinstance(value, skip_empty_types)
-                        and not value
+                if op <= _OP_VARIABLE_RAW:
+                    value_type = type(value)
+                    if value_type is str and default_stringify:
+                        str_content = value
+                    elif value_type is int and default_stringify and default_escape:
+                        # There is never anything to escape
+                        res_list_append(str(value))
+                        continue
+                    # Check the type first, since not every object works as a bool
+                    elif value is None or (
+                        isinstance(value, skip_empty_types) and not value
                     ):
                         continue
+                    else:
+                        str_content = stringify(value)
 
-                    str_content = stringify(value)
                     if str_content:
-                        if op == _OP_VARIABLE:
+                        # Usually there is nothing to escape, so avoid a function call
+                        if op == _OP_VARIABLE and (
+                            not default_escape
+                            or "&" in str_content
+                            or "<" in str_content
+                            or ">" in str_content
+                            or '"' in str_content
+                        ):
                             str_content = html_escape_fn(str_content)
                         res_list_append(str_content)
 
-            elif op == _OP_SECTION:
-                if value:
+                elif op == _OP_SECTION:
+                    if not value:
+                        jump(arg)
+                        continue
+
                     # Named tuples are more like objects, so don't iterate over them
                     if isinstance(value, list) or type(value) is tuple:
                         items = iter(value)
-                        stack.append((ops, context, parent, arg, items))
-                        parent = (context, parent)
+                        parent = (context, parent, context_dict, items)
                         context = next(items)
                     else:
-                        stack.append((ops, context, parent, None, None))
-                        parent = (context, parent)
+                        parent = (context, parent, context_dict, None)
                         context = value
-                    ops = iter(arg)
-                    break
+                    context_dict = context if isinstance(context, dict) else _EMPTY_DICT
 
-            # Inverted sections don't add to the context, since by definition
-            # there is nothing to add.
-            elif not value:
-                stack.append((ops, context, parent, None, None))
-                ops = iter(arg)
-                break
+                elif op == _OP_INVERTED_SECTION:
+                    # These don't add to the context, since by definition there is
+                    # nothing to add. This also means they don't need an end op.
+                    if value:
+                        jump(arg)
+
+                elif value:  # _OP_TEXT_SECTION
+                    if isinstance(value, list) or type(value) is tuple:
+                        arg *= len(value)
+                    res_list_append(arg)
+
+            elif op == _OP_SECTION_END:
+                assert parent is not None
+                items = parent[3]
+                if items is not None:
+                    for context in items:
+                        context_dict = (
+                            context if isinstance(context, dict) else _EMPTY_DICT
+                        )
+                        jump(arg)
+                        break
+                    else:
+                        context, parent, context_dict, _ = parent
+                else:
+                    context, parent, context_dict, _ = parent
+
+            elif op == _OP_PARTIAL:
+                partial = get_partial(key)
+                if partial is not None:
+                    partial_stack.append(ops)
+                    ops = iter(partial.get_program(arg))
+                    jump = ops.__setstate__
+                    break
         else:
             # Finished the current program
-            if not stack:
+            if not partial_stack:
                 return "".join(res_list)
 
-            _, _, _, body, items = stack[-1]
-            if items is not None:
-                for context in items:  # noqa: B007 (used after the loop)
-                    ops = iter(body)
-                    break
-                else:
-                    ops, context, parent, _, _ = stack.pop()
-            else:
-                ops, context, parent, _, _ = stack.pop()
+            ops = partial_stack.pop()
+            jump = ops.__setstate__
 
 
 class MustacheRenderer:
@@ -522,9 +580,9 @@ def process_raw_token_list(
         # token is a tag that can be standalone.
         if (
             token_type is TokenType.LITERAL
-            and prev_type in _STANDALONE_TOKENS
-            and token_data.isspace()
             and token_data.endswith("\n")
+            and token_data.isspace()
+            and prev_type in _STANDALONE_TOKENS
         ):
             if i == 1:
                 # The tag is at the start of the template

@@ -53,6 +53,11 @@ dev = [
   "typing-extensions>=4.15.0",
 ]
 
+[tool.uv.extra-build-variables]
+# mstache adds the date to its version without this, so building it from source fails.
+# That's needed on macOS, since there are no wheels for it.
+mstache = { TWINE_REPOSITORY = "pypi" }
+
 [tool.pytest.ini_options]
 testpaths = "tests"
 required_plugins = ["pytest-benchmark", "pytest-datadir"]
